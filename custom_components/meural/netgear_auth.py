@@ -88,6 +88,32 @@ class AuthenticationBlocked(MeuralAuthError):
     """AWS WAF blocked the Cognito authentication request."""
 
 
+def _jwt_claims(token: str | None) -> dict[str, Any]:
+    """Return the (unverified) claims of a JWT, or {} when it is not one."""
+    parts = token.split(".") if isinstance(token, str) else []
+    if len(parts) != 3:
+        return {}
+    try:
+        encoded = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(encoded))
+    except (binascii.Error, TypeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def email_from_tokens(*tokens: str | None) -> str | None:
+    """Return the account email named by the first token that carries one.
+
+    The tokens come from NETGEAR over TLS, so their claims say which account
+    was actually signed in to, independent of what a browser reported.
+    """
+    for token in tokens:
+        email = _jwt_claims(token).get("email")
+        if isinstance(email, str) and "@" in email:
+            return email.strip()
+    return None
+
+
 @dataclass(frozen=True)
 class PendingChallenge:
     """A Cognito challenge that needs an interactive response."""
@@ -523,12 +549,8 @@ class NetgearAuthenticator:
 
     @staticmethod
     def _jwt_expiration(token: str) -> float | None:
-        parts = token.split(".")
-        if len(parts) != 3:
-            return None
+        payload = _jwt_claims(token)
         try:
-            encoded = parts[1] + "=" * (-len(parts[1]) % 4)
-            payload = json.loads(base64.urlsafe_b64decode(encoded))
             return float(payload["exp"]) if "exp" in payload else None
-        except (binascii.Error, KeyError, TypeError, ValueError):
+        except (TypeError, ValueError):
             return None

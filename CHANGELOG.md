@@ -28,7 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - NETGEAR's "set a new password" challenge is no longer presented as a verification-code prompt (the entered code would have been submitted as the new account password). Sign-in now stops with a message explaining that the account must be updated at NETGEAR first.
 - A Canvas that has never been online (no local IP yet) no longer breaks setup of the whole account.
 - The "Last Seen by Cloud" sensor no longer fails when the cloud returns no status or a timestamp without a timezone.
-- Pausing an already paused Canvas no longer overwrites the remembered image duration, so "play" restores the right value.
+- Pausing an already paused Canvas no longer overwrites the remembered image duration, so "play" restores the right value. The remembered duration now also survives a Home Assistant restart.
+- Mobile sign-in: when NETGEAR's tokens name the signed-in account, that email is used instead of the one typed on the phone, so a sign-in for a different account can no longer replace the account being reauthenticated.
+- A verification code that is rejected twice now ends the sign-in with "start again" instead of offering retries that can no longer succeed.
 - Entities no longer keep listening to a coordinator if adding them to Home Assistant is aborted.
 - Background tasks (gallery refresh, artwork lookups) are now tied to the config entry and cancelled on unload.
 

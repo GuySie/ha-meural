@@ -21,6 +21,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.components.media_player import MediaClass, MediaType
 
@@ -179,7 +180,20 @@ async def async_setup_entry(
         "async_load_playlist",
     )
 
-class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEntity):
+class _PauseData(ExtraStoredData):
+    """The image duration a paused Canvas returns to on "play"."""
+
+    def __init__(self, pause_duration: int) -> None:
+        self.pause_duration = pause_duration
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return the data to store."""
+        return {"pause_duration": self.pause_duration}
+
+
+class MeuralEntity(
+    CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEntity, RestoreEntity
+):
     """Representation of a Meural entity."""
 
     def __init__(
@@ -242,6 +256,16 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
         if device_id in self.cloud_coordinator.data["devices"]:
             self._meural_device = self.cloud_coordinator.data["devices"][device_id]
             self._pause_duration = self._meural_device.get("imageDuration", 0)
+            if not self._pause_duration:
+                # Paused across a restart: bring back the duration that was
+                # active before the pause, so "play" restores it.
+                if (last := await self.async_get_last_extra_data()) is not None:
+                    try:
+                        self._pause_duration = int(
+                            last.as_dict().get("pause_duration") or 0
+                        )
+                    except (TypeError, ValueError):
+                        self._pause_duration = 0
             _LOGGER.info("Meural device %s: Setup completed", self.name)
 
         # Fetch initial current item if needed
@@ -326,6 +350,11 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
             self._last_fetched_item_id = None
             self._item_fetch_failed_id = current_item_id
             self._item_fetch_retry_at = time.monotonic() + ITEM_FETCH_RETRY_DELAY
+
+    @property
+    def extra_restore_state_data(self) -> ExtraStoredData:
+        """Persist the image duration to return to after a pause."""
+        return _PauseData(self._pause_duration)
 
     def _create_background_task(self, coro: Any, name: str) -> None:
         """Run a coroutine as a task that is cancelled when the entry unloads."""

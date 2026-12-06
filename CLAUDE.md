@@ -25,7 +25,7 @@ Run Home Assistant's hassfest validation (GitHub Actions will run this automatic
 python3 -m unittest discover -s tests
 ```
 
-`tests/test_local_api.py` and `tests/test_netgear_auth.py` load `pymeural.py`/`netgear_auth.py` standalone and only need `aiohttp`. `tests/test_coordinator.py` needs `homeassistant` installed and is skipped otherwise. There are no tests for the entities or the config flow; those still need manual testing.
+`tests/test_local_api.py` and `tests/test_netgear_auth.py` load `pymeural.py`/`netgear_auth.py` standalone and only need `aiohttp`. `tests/test_coordinator.py` and `tests/test_config_flow.py` need `homeassistant` installed and are skipped otherwise. The config flow tests stub Home Assistant's entry bookkeeping (no running `hass`). There are no tests for the entities; those still need manual testing.
 
 Check against a current Home Assistant, not whatever `pip` picks for the system Python: on an older interpreter pip silently installs an old release (Python 3.13 gets 2026.2). Create a matching environment first:
 
@@ -123,6 +123,7 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 - Media player entity implementing standard Home Assistant media player features
 - Coordinates between cloud and local data sources
 - `available` follows the local coordinator only; a cloud outage does not make a reachable Canvas unavailable
+- Is a `RestoreEntity` only to persist `_pause_duration` (the image duration to return to on "play") across restarts via `extra_restore_state_data`
 - Coordinator listeners are registered in `async_added_to_hass`; registering local coordinators with the cloud coordinator is done by `__init__.py`, not the entity
 - A failed current-item metadata lookup is retried at most every 60s for that item (`ITEM_FETCH_RETRY_DELAY`); a different item is looked up immediately
 - Registers custom services (set_brightness, preview_image, set_device_option, etc.)
@@ -144,6 +145,8 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 3. If NETGEAR requires OTP/MFA, the config flow asks for the verification code
 4. The Cognito token is exchanged through NETGEAR Accounts for Meural OAuth tokens
 5. Meural tokens are stored in the config entry; the password is never persisted (used only in-memory for the interactive sign-in, then discarded). `__init__.py` scrubs any password still stored by a pre-upgrade config entry on the next setup.
+   - Mobile sign-in: the email typed on the phone is self-reported, so `async_step_mobile_finish` replaces it with the `email` claim of NETGEAR's tokens when one is present (`netgear_auth.email_from_tokens`); whether the tokens carry that claim has not been confirmed against a real sign-in
+   - A verification code rejected `MAX_INVALID_CODES` (2) times aborts with `challenge_expired`
 6. Reauthentication (`async_step_reauth`) reuses the config entry's existing `trust_id`, so NETGEAR typically recognizes the device as already-trusted and skips a fresh OTP/MFA challenge. `async_step_reauth_confirm` remains as a compatibility shim (forwards to `async_step_password_login`) for reauth flows already open in the frontend before an upgrade.
 7. Access tokens are refreshed through NETGEAR Accounts. A failed refresh (invalid auth, connection error, or WAF block) is recorded in `pymeural.py`'s module-level `_AUTH_BACKOFF_STATE`, keyed by `trust_id` (or the config entry ID before one is known); further refresh attempts back off exponentially (60s, doubling to a 30-minute cap) until a refresh succeeds or `reset_auth_backoff()` clears it after a fresh interactive login. State is kept at module scope, not on the `PyMeural` instance, so it survives Home Assistant recreating `PyMeural` on every `ConfigEntryNotReady` retry.
 8. If the Meural refresh token fails outright (`InvalidAuth`), Home Assistant triggers the reauth flow; a `CannotConnect` or `AuthenticationBlocked` (WAF/rate-limit) failure raises `UpdateFailed` for retry instead, since re-entering credentials can't fix a network or WAF issue

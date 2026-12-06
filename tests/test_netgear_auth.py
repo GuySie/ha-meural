@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.util
+import json
 import sys
 import time
 import unittest
@@ -321,6 +323,19 @@ class NetgearAuthenticatorTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(1, len(session.requests))
         self.assertNotIn("NEW_PASSWORD_REQUIRED", auth.RESPONSE_KEY_MAP)
+
+    def test_email_is_read_from_first_token_that_names_one(self) -> None:
+        def jwt(claims: dict[str, Any]) -> str:
+            body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
+            return f"header.{body.rstrip('=')}.signature"
+
+        self.assertEqual(
+            "user@example.com",
+            auth.email_from_tokens(
+                None, "not-a-jwt", jwt({"sub": "1"}), jwt({"email": "user@example.com"})
+            ),
+        )
+        self.assertIsNone(auth.email_from_tokens(jwt({"email": 5}), "a.b.c"))
 
     async def test_rejected_refresh_requires_reauthentication(self) -> None:
         session = FakeSession(FakeResponse({"message": "Unauthorized"}, status=401))

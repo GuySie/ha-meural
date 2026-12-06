@@ -27,6 +27,9 @@ CONF_TRUST_ID = "trust_id"
 
 HEADER_FRONTEND_BASE = "HA-Frontend-Base"
 
+# Rejected verification codes after which the sign-in has to be started again.
+MAX_INVALID_CODES = 2
+
 DATA_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_EMAIL): str,
@@ -50,6 +53,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._trust_id: str | None = None
         self._mobile_cognito_access_token: str | None = None
         self._mobile_trust_id: str | None = None
+        self._invalid_code_count = 0
 
     async def async_step_user(
         self,
@@ -170,6 +174,16 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             result = await authenticator.exchange_cognito_token(
                 self._mobile_cognito_access_token
             )
+            # The email was typed into the sign-in page and posted back by the
+            # browser. Where NETGEAR's tokens name the account, trust those
+            # instead, so the entry cannot be bound to a different account
+            # than the one that was actually signed in to.
+            if token_email := netgear_auth.email_from_tokens(
+                result.id_token,
+                result.access_token,
+                self._mobile_cognito_access_token,
+            ):
+                self._email = token_email
             self._mobile_cognito_access_token = None
             return await self._finish_authentication(result)
         except netgear_auth.AuthenticationBlocked:
@@ -226,10 +240,16 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     err.challenge.name,
                 )
                 self._pending_challenge = err.challenge
+                self._invalid_code_count = 0
             except netgear_auth.InvalidChallenge:
                 _LOGGER.warning(
                     "Meural: Verification code rejected as invalid or expired"
                 )
+                self._invalid_code_count += 1
+                if self._invalid_code_count >= MAX_INVALID_CODES:
+                    # NETGEAR's challenge session is most likely spent by now;
+                    # further tries on this form could never succeed.
+                    return self.async_abort(reason="challenge_expired")
                 errors["base"] = "invalid_code"
             except netgear_auth.AuthenticationBlocked:
                 _LOGGER.warning(

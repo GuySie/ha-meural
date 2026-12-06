@@ -114,6 +114,21 @@ class LocalCoordinatorFailureTest(unittest.IsolatedAsyncioTestCase):
         refresh = local.cloud_coordinator.request_refresh_for_unreachable_device
         refresh.assert_called_once()
 
+    async def test_canvas_without_local_ip_fails_like_an_unreachable_one(self) -> None:
+        """No IP yet: polls fail as connection errors; nothing unexpected escapes."""
+        async with aiohttp.ClientSession() as session:
+            local = coord.LocalDataUpdateCoordinator(
+                MagicMock(), {"id": 7, "alias": "Never Online"}, session
+            )
+
+            first = await local._async_update_data()
+            await local._async_update_data()
+            with self.assertRaises(coord.UpdateFailed):
+                await local._async_update_data()
+
+        self.assertTrue(first["sleeping"])
+        self.assertFalse(local._unexpected_error_logged)
+
     async def test_missing_wifi_status_does_not_break_update(self) -> None:
         fields = coord.LocalDataUpdateCoordinator._parse_system_fields(
             {"wifi_status": None, "lux": 12}
@@ -152,6 +167,44 @@ class CloudCoordinatorTest(unittest.IsolatedAsyncioTestCase):
             timedelta(seconds=coord.CLOUD_UPDATE_INTERVAL), cloud.update_interval
         )
         cloud._create_background_task.assert_called_once()
+
+    async def test_wake_runs_a_real_refresh_and_reschedules(self) -> None:
+        """Same as above, without mocking the task: the cloud is really asked."""
+        import tempfile
+
+        from homeassistant.core import HomeAssistant
+        from homeassistant.helpers import frame
+
+        with tempfile.TemporaryDirectory() as config_dir:
+            hass = HomeAssistant(config_dir)
+            frame.async_setup(hass)
+            entry = MagicMock(pref_disable_polling=False)
+            entry.async_create_background_task = (
+                lambda hass, coro, name: hass.async_create_background_task(coro, name)
+            )
+            meural = MagicMock()
+            meural.get_user_devices = AsyncMock(return_value=[{"id": 7}])
+            cloud = coord.CloudDataUpdateCoordinator(hass, meural, entry)
+            cloud._last_gallery_fetch = 1e12
+            cloud.data = {"devices": {}}
+            unsubscribe = cloud.async_add_listener(lambda: None)
+            local = MagicMock(sleeping=True)
+            cloud.register_local_coordinator("7", local)
+            meural.get_user_devices.assert_not_awaited()
+
+            local.sleeping = False
+            cloud.notify_sleep_state_changed()
+            await hass.async_block_till_done(wait_background_tasks=True)
+
+            meural.get_user_devices.assert_awaited_once()
+            self.assertEqual({"7": {"id": 7}}, cloud.data["devices"])
+            self.assertEqual(
+                timedelta(seconds=coord.CLOUD_UPDATE_INTERVAL), cloud.update_interval
+            )
+            self.assertIsNotNone(cloud._unsub_refresh)
+
+            unsubscribe()
+            await cloud.async_shutdown()
 
     async def test_setting_write_failure_is_a_home_assistant_error(self) -> None:
         cloud = self._cloud()
