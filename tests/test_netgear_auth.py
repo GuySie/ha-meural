@@ -302,6 +302,26 @@ class NetgearAuthenticatorTest(unittest.IsolatedAsyncioTestCase):
             session.requests[1]["json"]["AuthFlow"],
         )
 
+    async def test_new_password_challenge_is_never_answered(self) -> None:
+        session = FakeSession(
+            FakeResponse(
+                {
+                    "ChallengeName": "NEW_PASSWORD_REQUIRED",
+                    "Session": "new-password-session",
+                    "ChallengeParameters": {},
+                }
+            )
+        )
+        authenticator = auth.NetgearAuthenticator(session, "trust-id")
+
+        # Must not surface as ChallengeRequired: whatever the user typed into
+        # the "verification code" form would become the new account password.
+        with self.assertRaises(auth.InvalidAuth):
+            await authenticator.authenticate("user@example.com", "secret")
+
+        self.assertEqual(1, len(session.requests))
+        self.assertNotIn("NEW_PASSWORD_REQUIRED", auth.RESPONSE_KEY_MAP)
+
     async def test_rejected_refresh_requires_reauthentication(self) -> None:
         session = FakeSession(FakeResponse({"message": "Unauthorized"}, status=401))
         authenticator = auth.NetgearAuthenticator(session, "trust-id")

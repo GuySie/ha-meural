@@ -9,7 +9,7 @@ from typing import Any
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import CONF_PASSWORD
-from homeassistant.data_entry_flow import FlowResult
+from homeassistant.data_entry_flow import AbortFlow, FlowResult
 from homeassistant.helpers import http
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -72,7 +72,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 self._email = user_input[CONF_EMAIL].strip()
             if self._email is None:
                 return self.async_abort(reason="unknown")
-            _LOGGER.debug("Meural: Attempting authentication for %s", self._email)
+            _LOGGER.debug("Meural: Attempting authentication")
             result = await self._start_authentication(
                 self._email,
                 user_input[CONF_PASSWORD],
@@ -186,6 +186,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "Meural: Mobile sign-in token was rejected as invalid or expired"
             )
             errors["base"] = "invalid_auth"
+        except AbortFlow:
+            # "Already configured" / "wrong account" must end the flow with
+            # their own message, not be reported as an unexpected error.
+            raise
         except Exception:  # pylint: disable=broad-except
             _LOGGER.exception("Meural: Unexpected exception finishing mobile sign-in")
             errors["base"] = "unknown"
@@ -240,6 +244,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     "Meural: Authentication session became invalid during challenge"
                 )
                 errors["base"] = "invalid_auth"
+            except AbortFlow:
+                raise
             except Exception:  # pylint: disable=broad-except
                 _LOGGER.exception(
                     "Meural: Unexpected exception completing authentication challenge"
@@ -285,8 +291,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             _LOGGER.warning("Meural: Cannot connect to Netgear authentication services")
             errors["base"] = "cannot_connect"
         except netgear_auth.InvalidAuth:
-            _LOGGER.warning("Meural: Invalid credentials for account %s", email)
+            _LOGGER.warning("Meural: NETGEAR rejected the sign-in")
             errors["base"] = "invalid_auth"
+        except AbortFlow:
+            raise
         except Exception:  # pylint: disable=broad-except
             _LOGGER.exception("Meural: Unexpected exception authenticating account")
             errors["base"] = "unknown"
@@ -298,6 +306,24 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> FlowResult:
         """Create or update the config entry with Meural OAuth tokens."""
         assert self._email is not None
+        email_key = self._email.strip().casefold()
+
+        if self.source == config_entries.SOURCE_REAUTH:
+            # The mobile sign-in page asks for the email again. Treat it as the
+            # same account when only capitalisation or spacing differs from the
+            # stored one, and keep the stored spelling.
+            reauth_entry = self._get_reauth_entry()
+            if (
+                reauth_entry.unique_id
+                and reauth_entry.unique_id.strip().casefold() == email_key
+            ):
+                self._email = reauth_entry.unique_id
+        elif any(
+            entry.unique_id and entry.unique_id.strip().casefold() == email_key
+            for entry in self._async_current_entries()
+        ):
+            raise AbortFlow("already_configured")
+
         data = {
             CONF_EMAIL: self._email,
             "token": result.access_token,
@@ -313,14 +339,14 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         await self.async_set_unique_id(self._email, raise_on_progress=False)
         if self.source == config_entries.SOURCE_REAUTH:
             self._abort_if_unique_id_mismatch(reason="wrong_account")
-            _LOGGER.info("Meural: Successfully reauthenticated account %s", self._email)
+            _LOGGER.info("Meural: Successfully reauthenticated the account")
             return self.async_update_reload_and_abort(
                 self._get_reauth_entry(),
                 data=data,
             )
 
         self._abort_if_unique_id_configured()
-        _LOGGER.info("Meural: Successfully authenticated account %s", self._email)
+        _LOGGER.info("Meural: Successfully authenticated the account")
         return self.async_create_entry(title=self._email, data=data)
 
     @staticmethod

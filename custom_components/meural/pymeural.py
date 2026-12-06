@@ -24,6 +24,8 @@ _LOGGER = logging.getLogger(__name__)
 BASE_URL = "https://api.meural.com/v1/"
 LOCAL_READ_ATTEMPTS = 2
 LOCAL_RETRY_DELAY = 0.25
+POSTCARD_DOWNLOAD_TIMEOUT = 20
+POSTCARD_UPLOAD_TIMEOUT = 30
 
 # Backoff before retrying a token refresh after a failure, to avoid hammering the
 # auth endpoint (e.g. during an upstream WAF/rate-limit block). Doubles on each
@@ -163,7 +165,9 @@ class PyMeural:
                     return response.get("data", response)
                 except ClientResponseError as err:
                     if err.status != 401:
-                        _LOGGER.error("Meural: Cloud request failed: %s", err)
+                        # Callers report the failure; logging it here as well
+                        # doubled every error during a cloud outage.
+                        _LOGGER.debug("Meural: Cloud request failed: %s", err)
                         raise
                     self.token = None
                     self.expires_at = None
@@ -175,7 +179,7 @@ class PyMeural:
                         "Meural: Cloud request returned 401; refreshing session once"
                     )
                 except Exception as err:
-                    _LOGGER.error("Meural: Cloud request failed: %s", err)
+                    _LOGGER.debug("Meural: Cloud request failed: %s", err)
                     raise
 
         raise InvalidAuth("Unable to obtain a valid Meural access token")
@@ -311,7 +315,9 @@ class LocalMeural:
 
     def __init__(self, device: dict[str, Any], session: aiohttp.ClientSession) -> None:
         """Initialize LocalMeural client."""
-        self.ip: str = device["localIp"]
+        # A Canvas that has never been online has no local IP yet; requests then
+        # fail like any unreachable device instead of breaking account setup.
+        self.ip: str = str(device.get("localIp") or "")
         self.device = device
         self.session = session
 
@@ -360,6 +366,11 @@ class LocalMeural:
                         **kwargs,
                     ) as resp:
                         response = await resp.json(content_type=None)
+                        if response.get("status") == "fail":
+                            raise LocalCommandError(
+                                f"Canvas at {self.ip} rejected {path}: "
+                                f"{response.get('response')}"
+                            )
                         return response["response"]
             except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as err:
                 if attempt + 1 < attempts:
@@ -432,7 +443,7 @@ class LocalMeural:
 
     async def send_get_sleep(self) -> bool:
         """Get sleep status."""
-        return await self.request("get", "control_check/sleep/")
+        return bool(await self.request("get", "control_check/sleep/"))
 
     async def send_get_system(self) -> dict[str, Any]:
         """Get system information."""
@@ -462,58 +473,67 @@ class LocalMeural:
             "get", f"get_frame_items_by_gallery_json/{gallery_id}"
         )
 
-    async def send_postcard(
-        self, url: str, content_type: str
-    ) -> aiohttp.ClientResponse:
-        # photo uploads are done doing a multipart/form-data form
-        # with key 'photo' and value being the image data
+    async def send_postcard(self, url: str, content_type: str) -> None:
+        """Download an image and show it on the Canvas as a temporary preview.
 
-        # FIXME: meural accepts image/jpeg but not image/jpg
+        Photo uploads are a multipart/form-data form with key 'photo' holding
+        the image data. Raises LocalCommandError when the image cannot be
+        downloaded or the Canvas rejects it, so the calling action fails
+        visibly instead of reporting success.
+        """
+        # Meural accepts image/jpeg but not image/jpg
         if content_type == "image/jpg":
             content_type = "image/jpeg"
 
-        _LOGGER.info(
-            "Meural device %s: Sending postcard. URL is %s",
-            self.device["alias"],
-            url,
-        )
-        async with asyncio.timeout(10):
-            response = await self.session.get(url)
-            image = await response.read()
-        _LOGGER.info(
-            "Meural device %s: Sending postcard. Downloaded %d bytes of image",
-            self.device["alias"],
-            len(image),
-        )
+        alias = self.device.get("alias", self.ip)
+        # The query string can carry a signed, temporarily valid access token
+        # (Home Assistant media URLs do), so keep it out of the log.
+        safe_url = url.split("?", 1)[0]
+        _LOGGER.debug("Meural device %s: Sending postcard from %s", alias, safe_url)
+
+        async with asyncio.timeout(POSTCARD_DOWNLOAD_TIMEOUT):
+            async with self.session.get(url) as download:
+                if download.status >= 400:
+                    raise LocalCommandError(
+                        f"Could not download the image from {safe_url}: "
+                        f"HTTP {download.status}"
+                    )
+                image = await download.read()
+        if not image:
+            raise LocalCommandError(f"The image at {safe_url} is empty")
 
         data = aiohttp.FormData()
-        data.add_field("photo", image, content_type=content_type)
-        response = await self.session.post(
-            f"http://{self.ip}/remote/postcard", data=data
-        )
-        _LOGGER.info(
-            "Meural device %s: Sending postcard. Response: %s",
-            self.device["alias"],
-            response,
-        )
-        text = await response.text()
+        # filename="photo" is what aiohttp 3 sends implicitly for a bytes
+        # value; aiohttp 4 no longer does, and the Canvas expects a file field.
+        data.add_field("photo", image, content_type=content_type, filename="photo")
+        async with asyncio.timeout(POSTCARD_UPLOAD_TIMEOUT):
+            # Writes always ask for a fresh connection (see request()).
+            async with self.session.post(
+                f"http://{self.ip}/remote/postcard",
+                data=data,
+                headers={"Connection": "close"},
+            ) as upload:
+                text = await upload.text()
 
-        r = json.loads(text)
-        _LOGGER.info(
-            "Meural device %s: Sending postcard. Image uploaded, status: %s, response: %s",
-            self.device["alias"],
-            r["status"],
-            r["response"],
-        )
-        if r["status"] != "pass":
-            _LOGGER.error(
-                "Meural device %s: Sending postcard. Could not upload, response: %s",
-                self.device["alias"],
-                r["response"],
+        try:
+            result = json.loads(text)
+        except ValueError as err:
+            raise LocalCommandError(
+                f"Canvas at {self.ip} returned an unreadable postcard response"
+            ) from err
+        if not isinstance(result, dict) or result.get("status") != "pass":
+            detail = result.get("response") if isinstance(result, dict) else result
+            raise LocalCommandError(
+                f"Canvas at {self.ip} rejected the image: {detail}"
             )
-
-        return response
+        _LOGGER.debug(
+            "Meural device %s: Postcard uploaded (%d bytes)", alias, len(image)
+        )
 
 
 class DeviceTurnedOff(HomeAssistantError):
     """Error to indicate device turned off or not connected to the network."""
+
+
+class LocalCommandError(HomeAssistantError):
+    """The Canvas answered, but reported that a local command failed."""

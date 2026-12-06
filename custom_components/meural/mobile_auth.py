@@ -23,6 +23,7 @@ from .netgear_auth import (
     COGNITO_URL,
     PASSWORD_CHALLENGE_EXCLUSION_KEYWORDS,
     RESPONSE_KEY_MAP,
+    UNSUPPORTED_CHALLENGES,
     USER_MIGRATION_KEYWORDS,
     WAF_BLOCK_PAGE_KEYWORDS,
     WAF_ERROR_KEYWORDS,
@@ -306,6 +307,7 @@ def _mobile_login_html(nonce: str, trust_id: str | None) -> str:
     password_challenge_exclusion_keywords = json.dumps(
         list(PASSWORD_CHALLENGE_EXCLUSION_KEYWORDS)
     )
+    unsupported_challenges = json.dumps(list(UNSUPPORTED_CHALLENGES))
     waf_error_keywords = json.dumps(list(WAF_ERROR_KEYWORDS))
     waf_block_page_keywords = json.dumps(list(WAF_BLOCK_PAGE_KEYWORDS))
     user_migration_keywords = json.dumps(list(USER_MIGRATION_KEYWORDS))
@@ -368,6 +370,7 @@ const COGNITO_CLIENT_ID = {client_id};
 const COGNITO_URL = {cognito_url};
 const EXISTING_TRUST_ID = {existing_trust_id};
 const RESPONSE_KEY_MAP = {response_key_map};
+const UNSUPPORTED_CHALLENGES = {unsupported_challenges};
 const PASSWORD_CHALLENGE_EXCLUSION_KEYWORDS = {password_challenge_exclusion_keywords};
 const WAF_ERROR_KEYWORDS = {waf_error_keywords};
 const WAF_BLOCK_PAGE_KEYWORDS = {waf_block_page_keywords};
@@ -490,6 +493,9 @@ async function processResponse(response, attempt = 0) {{
     const session = response.Session;
     const parameters = response.ChallengeParameters || {{}};
     if (!name || !session) throw new Error("NETGEAR returned an unsupported sign-in response.");
+    if (UNSUPPORTED_CHALLENGES.includes(name)) {{
+      throw new Error("NETGEAR needs you to update your account first (" + name + "). Sign in at NETGEAR or in the Meural app, then try again.");
+    }}
     const challenge = {{ name, session, parameters, attempt }};
     if (passwordAnswersChallenge(name, parameters, attempt)) {{
       response = await respond(challenge, currentPassword);

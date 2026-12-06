@@ -17,8 +17,15 @@ HA-meural is a Home Assistant custom component that integrates NETGEAR Meural Ca
 Run Home Assistant's hassfest validation (GitHub Actions will run this automatically on push):
 ```bash
 # This validation runs via GitHub Actions (.github/workflows/hassfest.yaml)
-# No local test suite exists
 ```
+
+### Unit Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+`tests/test_local_api.py` and `tests/test_netgear_auth.py` load `pymeural.py`/`netgear_auth.py` standalone and only need `aiohttp`. `tests/test_coordinator.py` needs `homeassistant` installed and is skipped otherwise. There are no tests for the entities or the config flow; those still need manual testing.
 
 ### Manual Testing
 
@@ -40,7 +47,9 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 - Handles authentication errors and triggers reauth flow
 - Shared across all devices for a single account
 - Aggregates sleep state across all entities to determine polling interval
-- `async_apply_device_setting()`: writes a cloud-backed setting via `PyMeural.update_device()` then optimistically patches the cached device dict and calls `async_set_updated_data()`; used by the number, select, and switch entities' `async_set_native_value`/`async_select_option`/`async_turn_on`/`async_turn_off` instead of each duplicating that update+patch logic
+- When a device wakes (interval drops from 3600s to 60s) it requests an immediate refresh: assigning `update_interval` does not reschedule the already-queued poll
+- `async_apply_device_settings()` (and the single-key `async_apply_device_setting()`): writes cloud-backed settings via `PyMeural.update_device()` then optimistically patches the cached device dict and calls `async_set_updated_data()`; a connection error/timeout is raised as `HomeAssistantError`. Used by the number, select, and switch entities and by the media player's pause/play/shuffle/`set_device_option`, so all entities of a device update together
+- Background tasks go through `entry.async_create_background_task()` so they are cancelled on unload
 
 **LocalDataUpdateCoordinator** (`coordinator.py:229-450`):
 - Polls local device API every 10 seconds
@@ -49,6 +58,8 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 - When device is sleeping, skips gallery fetches but still polls `send_get_system()` so sensor data (lux, free space, WiFi signal) continues to update every 10 seconds
 - Gracefully handles offline devices without failing the integration
 - Preserves last known sleep state on transient connection failures (no flickering)
+- After an optimistic wake (`set_sleeping_optimistic(False)`), a "still sleeping" report is ignored for `WAKE_GRACE_PERIOD` (30s) while the Canvas wakes up
+- An unexpected (non-connection) error is logged with traceback once, not on every poll
 - Returns cached data when device is unreachable
 
 ### Core Components
@@ -62,12 +73,16 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 
 **NetgearAuthenticator** (`netgear_auth.py`):
 - Handles password and OTP/MFA Cognito challenges interactively through the config flow
+- Challenges in `UNSUPPORTED_CHALLENGES` (`NEW_PASSWORD_REQUIRED`) are never offered as a code prompt; they raise `InvalidAuth` (the answer would be set as the new account password)
 - Exchanges the Cognito access token for Meural access, ID, and refresh tokens
 - Refreshes Meural access tokens through NETGEAR Accounts without repeating password login
 - Reuses a persistent trust identifier and never uses the stored password for background refresh
 - Detects a NETGEAR CloudFront/WAF block from either a JSON `ForbiddenException`-style body or an HTML block page (CloudFront's own 403 response has no JSON body)
 - A 429 or 5xx from NETGEAR while submitting a challenge answer or refreshing a token raises `CannotConnect`, not a credential/challenge error, so a transient outage doesn't get misreported as a bad code or invalid auth
-- Shared lookup tables (`RESPONSE_KEY_MAP`, `PASSWORD_CHALLENGE_EXCLUSION_KEYWORDS`, `WAF_ERROR_KEYWORDS`, `WAF_BLOCK_PAGE_KEYWORDS`, `USER_MIGRATION_KEYWORDS`) are re-exported and embedded verbatim into the browser-side Cognito flow in `mobile_auth.py`, so the standalone mobile sign-in page's challenge/WAF-detection logic can't drift from this module's data (the control flow itself still has to be duplicated in JS since that page runs standalone in a phone's browser)
+- Shared lookup tables (`RESPONSE_KEY_MAP`, `PASSWORD_CHALLENGE_EXCLUSION_KEYWORDS`, `WAF_ERROR_KEYWORDS`, `WAF_BLOCK_PAGE_KEYWORDS`, `USER_MIGRATION_KEYWORDS`, `UNSUPPORTED_CHALLENGES`) are re-exported and embedded verbatim into the browser-side Cognito flow in `mobile_auth.py`, so the standalone mobile sign-in page's challenge/WAF-detection logic can't drift from this module's data (the control flow itself still has to be duplicated in JS since that page runs standalone in a phone's browser)
+
+**meural_command** (`entity.py`):
+- Decorator for entity action methods; converts `aiohttp.ClientError`/timeouts into `HomeAssistantError` so a failed action shows a readable error. Actions should raise `ServiceValidationError` for bad input and `HomeAssistantError` for failures rather than logging and returning
 
 **MeuralDeviceInfoMixin** (`entity.py`):
 - Shared `device_info` property (keyed by the device's `productKey`) mixed into the light, number, select, sensor, and switch entity classes, replacing a property that used to be duplicated in each of those files
@@ -76,6 +91,7 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 - Local device API client for Canvas web server (http://DEVICE-IP/remote/)
 - Controls device directly without cloud dependency
 - Handles device sleep/wake detection
+- Raises `LocalCommandError` when the Canvas answers `"status": "fail"`, and from `send_postcard()` when the image download fails, is empty, or the Canvas rejects the upload
 
 **MeuralBacklightLight** (`light.py`):
 - Light entity controlling the Canvas backlight brightness
@@ -93,6 +109,9 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 **MeuralEntity** (`media_player.py`):
 - Media player entity implementing standard Home Assistant media player features
 - Coordinates between cloud and local data sources
+- `available` follows the local coordinator only; a cloud outage does not make a reachable Canvas unavailable
+- Coordinator listeners are registered in `async_added_to_hass`; registering local coordinators with the cloud coordinator is done by `__init__.py`, not the entity
+- Current-item metadata lookups through the cloud are retried at most every 60s after a failure (`ITEM_FETCH_RETRY_DELAY`)
 - Registers custom services (set_brightness, preview_image, set_device_option, etc.)
 - Detects physical device rotation via gsensor changes when orientationMatch is enabled
 - Reloads current gallery after orientation change to force `current_item` update (local API limitation)
@@ -134,7 +153,7 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 - `media_player.py`: Media player entity implementation and custom services
 - `light.py`: Backlight light entity
 - `sensor.py`: Sensor entities (ambient light, free space, WiFi signal, last cloud contact)
-- `entity.py`: `MeuralDeviceInfoMixin`, the shared `device_info` property used by the light, number, select, sensor, and switch entities
+- `entity.py`: `MeuralDeviceInfoMixin` (shared `device_info` for the light, number, select, sensor, and switch entities) and the `meural_command` action decorator
 - `pymeural.py`: API clients for both cloud and local interfaces
 - `netgear_auth.py`: NETGEAR Accounts/Cognito authentication (interactive login, OTP/MFA challenges, token refresh, WAF detection)
 - `mobile_auth.py`: Browser-assisted mobile sign-in handoff for a blocked home IP
@@ -147,7 +166,7 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 
 - **aiohttp**: Async HTTP client (provided by Home Assistant); the fork's interactive NETGEAR flow uses this, not boto3 — upstream's `manifest.json` still lists `boto3` (its own auth flow depends on it), so merging from upstream will keep reintroducing a `boto3` requirement into this fork's `manifest.json` that nothing here actually imports. Drop it again after each upstream merge.
 - Home Assistant 2026.8+ (upstream v2.4.1 dependency baseline); declared as the minimum in `hacs.json`. Raise it there before using an API from a newer release (e.g. `UpdateFailedUnreachable` needs 2026.12, the central `reauth_successful` translation 2026.10).
-- Python 3.11+
+- Python 3.13+ (what Home Assistant 2026.8 requires; `entity.py` uses PEP 695 generics)
 
 ## Custom Services
 

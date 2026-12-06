@@ -41,8 +41,11 @@ RESPONSE_KEY_MAP = {
     "SMS_MFA": "SMS_MFA_CODE",
     "SMS_OTP": "SMS_OTP_CODE",
     "SOFTWARE_TOKEN_MFA": "SOFTWARE_TOKEN_MFA_CODE",
-    "NEW_PASSWORD_REQUIRED": "NEW_PASSWORD",
 }
+# Challenges that must never be answered from a "verification code" field.
+# NEW_PASSWORD_REQUIRED's answer becomes the account's new password, so it has
+# to be completed at NETGEAR itself, not typed into a code prompt.
+UNSUPPORTED_CHALLENGES = ("NEW_PASSWORD_REQUIRED",)
 PASSWORD_CHALLENGE_EXCLUSION_KEYWORDS = (
     "otp",
     "verification",
@@ -239,12 +242,26 @@ class NetgearAuthenticator:
                     "Cognito returned neither tokens nor a supported challenge"
                 )
 
+            # Parameter values can hold a (masked) email or phone number, so
+            # only their names are logged.
             _LOGGER.debug(
                 "Meural: Cognito challenge %s (attempt %d) with parameters: %s",
                 challenge_name,
                 attempt,
-                parameters,
+                sorted(parameters),
             )
+
+            if challenge_name in UNSUPPORTED_CHALLENGES:
+                _LOGGER.warning(
+                    "Meural: NETGEAR requires an account action (%s) that cannot "
+                    "be completed from Home Assistant. Sign in at NETGEAR or in "
+                    "the Meural app first, then try again",
+                    challenge_name,
+                )
+                raise InvalidAuth(
+                    f"NETGEAR requires {challenge_name}, which must be completed "
+                    "at NETGEAR before signing in here"
+                )
 
             pending = PendingChallenge(
                 username=username,

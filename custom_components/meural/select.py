@@ -16,7 +16,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, LOCAL_UPDATE_INTERVAL
 from .coordinator import CloudDataUpdateCoordinator, LocalDataUpdateCoordinator
-from .entity import MeuralDeviceInfoMixin
+from .entity import MeuralDeviceInfoMixin, meural_command
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -151,6 +151,7 @@ class MeuralDisplayOrientationSelect(
             return self._optimistic_option
         return self._reported_option()
 
+    @meural_command
     async def async_select_option(self, option: str) -> None:
         """Set the display orientation through the local Canvas API."""
         _LOGGER.info(

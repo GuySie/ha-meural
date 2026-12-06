@@ -18,7 +18,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import CloudDataUpdateCoordinator, LocalDataUpdateCoordinator
-from .entity import MeuralDeviceInfoMixin
+from .entity import MeuralDeviceInfoMixin, meural_command
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -99,6 +99,7 @@ class MeuralBacklightLight(
             return None
         return math.floor(level * 255 / 100)
 
+    @meural_command
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on / set brightness. Wakes device first if sleeping."""
         if self.coordinator.sleeping:
@@ -122,6 +123,7 @@ class MeuralBacklightLight(
             self._optimistic_brightness = ha_brightness
             self.async_write_ha_state()
 
+    @meural_command
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off backlight by suspending the Canvas device."""
         _LOGGER.info(

@@ -2,9 +2,39 @@
 
 from __future__ import annotations
 
+import asyncio
+import functools
+from collections.abc import Awaitable, Callable
 from typing import Any
 
+import aiohttp
+from homeassistant.exceptions import HomeAssistantError
+
 from .const import DOMAIN
+
+
+def meural_command[**P, R](
+    func: Callable[P, Awaitable[R]],
+) -> Callable[P, Awaitable[R]]:
+    """Report a failed Canvas or cloud request as a Home Assistant error.
+
+    Entity actions talk to the Canvas and the Meural cloud through aiohttp.
+    Without this, a dropped connection or timeout reaches the user as a raw
+    aiohttp exception ("Unknown error") with a traceback in the log. Errors
+    that already are HomeAssistantErrors (authentication problems, a rejected
+    local command, invalid input) pass through unchanged.
+    """
+
+    @functools.wraps(func)
+    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return await func(*args, **kwargs)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            raise HomeAssistantError(
+                f"Meural request failed: {str(err) or type(err).__name__}"
+            ) from err
+
+    return wrapper
 
 
 class MeuralDeviceInfoMixin:

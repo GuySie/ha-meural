@@ -1,24 +1,26 @@
 from __future__ import annotations
 
-from datetime import timedelta
 import logging
 import asyncio
 import random
+import time
 from typing import Any
 
 import aiohttp
 import voluptuous as vol
 
 from homeassistant.components.media_player import MediaPlayerEntity
-from homeassistant.auth.models import RefreshToken
 from homeassistant.components import media_source
-from homeassistant.components.http.auth import async_sign_path
-from homeassistant.components.media_player import BrowseError, BrowseMedia
+from homeassistant.components.media_player import (
+    BrowseError,
+    BrowseMedia,
+    async_process_play_media_url,
+)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.network import get_url
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.components.media_player import MediaClass, MediaType
 
@@ -34,9 +36,16 @@ from homeassistant.components.media_player.const import (
 
 from .const import DOMAIN, SD_CARD_FOLDER_MAX_ID
 from .coordinator import CloudDataUpdateCoordinator, LocalDataUpdateCoordinator
-from .netgear_auth import CannotConnect, InvalidAuth
+from .entity import meural_command
+from .netgear_auth import MeuralAuthError
 
 _LOGGER = logging.getLogger(__name__)
+
+SUPPORTED_IMAGE_TYPES = ("image/jpg", "image/png", "image/jpeg")
+
+# After a failed artwork-metadata lookup, wait this long before asking the cloud
+# for the same item again, instead of retrying on every 10s local poll.
+ITEM_FETCH_RETRY_DELAY = 60
 
 MEURAL_SUPPORT = (
     MediaPlayerEntityFeature.BROWSE_MEDIA
@@ -190,19 +199,11 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
         self._current_item: dict[str, Any] = {}
         self._pause_duration = 0
         self._last_fetched_item_id: int | None = None
+        self._item_fetch_retry_at = 0.0
         self._last_gsensor: str | None = None
-
-        # Start listening to local coordinator updates
-        self.async_on_remove(
-            self.local_coordinator.async_add_listener(self._handle_local_coordinator_update)
-        )
-
-        # Unregister local coordinator when entity is removed
-        self.async_on_remove(
-            lambda: self.cloud_coordinator.unregister_local_coordinator(
-                self.meural_device_id
-            )
-        )
+        # Fallback thumbnails for playlists the cloud lists without a cover,
+        # keyed by gallery ID, so the media browser looks each one up once.
+        self._gallery_thumbnails: dict[str, str] = {}
 
     @property
     def meural_device_id(self) -> str:
@@ -223,9 +224,15 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
         """Run when entity is added to hass."""
         await super().async_added_to_hass()
 
-        # Register this entity's local coordinator with cloud coordinator
-        self.cloud_coordinator.register_local_coordinator(
-            self.meural_device_id, self.local_coordinator
+        # Listen to local coordinator updates for as long as the entity exists.
+        # (Which Canvases the cloud coordinator tracks is owned by the
+        # integration setup in __init__.py, not by this entity: disabling the
+        # media player must not stop sleep and IP tracking for the Canvas's
+        # other entities.)
+        self.async_on_remove(
+            self.local_coordinator.async_add_listener(
+                self._handle_local_coordinator_update
+            )
         )
 
         # Get device info from cloud coordinator
@@ -258,45 +265,60 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
         if not gallery_status:
             return
 
-        current_gallery = int(gallery_status.get("current_gallery", 0))
-        if current_gallery > SD_CARD_FOLDER_MAX_ID:
-            try:
-                current_item_id = int(gallery_status.get("current_item", 0))
-                # Only fetch if item ID has changed to avoid unnecessary cloud API calls
-                if current_item_id and current_item_id != self._last_fetched_item_id:
-                    _LOGGER.debug(
-                        "Meural device %s: Fetching cloud data for item %s to update thumbnail",
-                        self.name,
-                        current_item_id,
-                    )
-                    self._current_item = await self.meural.get_item(current_item_id)
-                    self._last_fetched_item_id = current_item_id
-                    # Update UI with new thumbnail
-                    self.async_write_ha_state()
-            except (
-                aiohttp.ClientError,
-                asyncio.TimeoutError,
-                KeyError,
-                InvalidAuth,
-                CannotConnect,
-            ) as err:
-                _LOGGER.warning(
-                    "Meural device %s: Error getting current item information: %s",
-                    self.name,
-                    err,
-                )
-                self._current_item = {}
-                # Reset last fetched ID on error to retry next time
-                self._last_fetched_item_id = None
-        else:
+        try:
+            current_gallery = int(gallery_status.get("current_gallery") or 0)
+            current_item_id = int(gallery_status.get("current_item") or 0)
+        except (TypeError, ValueError):
+            return
+
+        if current_gallery <= SD_CARD_FOLDER_MAX_ID:
+            # Local SD-card folder: the cloud has no metadata for its items.
+            self._current_item = {}
+            self._last_fetched_item_id = None
+            return
+
+        # Only fetch if the item changed, to avoid unnecessary cloud API calls.
+        if not current_item_id or current_item_id == self._last_fetched_item_id:
+            return
+        if time.monotonic() < self._item_fetch_retry_at:
+            return
+
+        try:
             _LOGGER.debug(
-                "Meural device %s: Gallery %s is a local SD-card folder",
+                "Meural device %s: Fetching cloud data for item %s to update thumbnail",
                 self.name,
-                current_gallery,
+                current_item_id,
+            )
+            self._current_item = await self.meural.get_item(current_item_id)
+            self._last_fetched_item_id = current_item_id
+            self._item_fetch_retry_at = 0.0
+            # Update UI with new thumbnail
+            self.async_write_ha_state()
+        except (
+            aiohttp.ClientError,
+            asyncio.TimeoutError,
+            KeyError,
+            # Covers InvalidAuth, CannotConnect and AuthenticationBlocked (the
+            # last one is what an authentication backoff raises).
+            MeuralAuthError,
+        ) as err:
+            # Warn once per outage, then stay quiet until a fetch succeeds.
+            log = _LOGGER.debug if self._item_fetch_retry_at else _LOGGER.warning
+            log(
+                "Meural device %s: Error getting current item information: %s",
+                self.name,
+                err,
             )
             self._current_item = {}
-            # Reset last fetched ID when in SD card folder
+            # Retry later, not on every local poll.
             self._last_fetched_item_id = None
+            self._item_fetch_retry_at = time.monotonic() + ITEM_FETCH_RETRY_DELAY
+
+    def _create_background_task(self, coro: Any, name: str) -> None:
+        """Run a coroutine as a task that is cancelled when the entry unloads."""
+        self.cloud_coordinator.entry.async_create_background_task(
+            self.hass, coro, name
+        )
 
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the cloud coordinator."""
@@ -333,13 +355,19 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
                 )
                 self._current_item = {}
                 self._last_fetched_item_id = None
-                self.hass.async_create_task(self._reload_gallery_on_orientation_change())
+                self._create_background_task(
+                    self._reload_gallery_on_orientation_change(),
+                    "meural reload gallery after rotation",
+                )
             else:
                 # When local data updates, fetch current item if it changed
                 gallery_status = self.local_coordinator.data.get("gallery_status", {})
                 if gallery_status:
                     # Schedule fetching current item in the background
-                    self.hass.async_create_task(self._fetch_current_item_if_needed())
+                    self._create_background_task(
+                        self._fetch_current_item_if_needed(),
+                        "meural fetch current item",
+                    )
             if gsensor is not None:
                 self._last_gsensor = gsensor
 
@@ -365,20 +393,23 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
             },
             "name": self.name,
             "manufacturer": "NETGEAR",
-            "model": self._meural_device["frameModel"]["name"],
-            "sw_version": (self.local_coordinator.data or {}).get("version") or self._meural_device["version"],
-            "configuration_url": f"http://{self._meural_device['localIp']}/remote/",
+            "model": (self._meural_device.get("frameModel") or {}).get("name"),
+            "sw_version": (self.local_coordinator.data or {}).get("version") or self._meural_device.get("version"),
+            "configuration_url": (
+                f"http://{local_ip}/remote/"
+                if (local_ip := self._meural_device.get("localIp"))
+                else None
+            ),
         }
 
     @property
     def available(self) -> bool:
         """Return if entity is available."""
-        # Entity is available if coordinators are working and device is not offline
-        return (
-            self.coordinator.last_update_success
-            and self.local_coordinator.last_update_success
-            and self._meural_device.get("status") != "offline"
-        )
+        # Availability follows the local connection only. Power, navigation and
+        # playlist selection work through the Canvas itself, so a Meural cloud
+        # outage or a NETGEAR sign-in block must not make the player unusable;
+        # cloud-backed actions report their own error while the cloud is down.
+        return self.local_coordinator.last_update_success
 
     @property
     def state(self) -> str:
@@ -402,12 +433,10 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
         """Flag media player features that are supported."""
         return MEURAL_SUPPORT
 
-    def _cloud_only_galleries(self) -> list[dict]:
-        """Return cloud galleries not yet loaded on this device."""
-        if not self.cloud_coordinator.data or not self.local_coordinator.data:
+    def _cloud_galleries(self) -> list[dict]:
+        """Return this device's and the account's cloud galleries, deduplicated."""
+        if not self.cloud_coordinator.data:
             return []
-
-        local_ids = {int(g["id"]) for g in self.local_coordinator.data.get("galleries", [])}
 
         device_galleries = self.cloud_coordinator.data.get("device_galleries", {}).get(self.meural_device_id, [])
         user_galleries = self.cloud_coordinator.data.get("user_galleries", [])
@@ -418,8 +447,15 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
             if g["id"] not in seen_ids:
                 seen_ids.add(g["id"])
                 remote_galleries.append(g)
+        return remote_galleries
 
-        return [g for g in remote_galleries if g["id"] not in local_ids]
+    def _cloud_only_galleries(self) -> list[dict]:
+        """Return cloud galleries not yet loaded on this device."""
+        if not self.cloud_coordinator.data or not self.local_coordinator.data:
+            return []
+
+        local_ids = {int(g["id"]) for g in self.local_coordinator.data.get("galleries", [])}
+        return [g for g in self._cloud_galleries() if g["id"] not in local_ids]
 
     @property
     def source_list(self) -> list[str]:
@@ -482,8 +518,9 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
     @property
     def shuffle(self):
         """Boolean if shuffling is enabled."""
-        return self._meural_device["imageShuffle"]
+        return self._meural_device.get("imageShuffle")
 
+    @meural_command
     async def async_set_device_option(
         self,
         orientation=None,
@@ -536,37 +573,46 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
             params["schedulerEnabled"] = schedulerEnabled
         if galleryRotation is not None:
             params["galleryRotation"] = galleryRotation
-        _LOGGER.info("Meural device %s: Setting options. Setting options on Meural server", self.name)
-        await self.meural.update_device(self.meural_device_id, params)
+        if not params:
+            raise ServiceValidationError("No device option was given to change")
+        _LOGGER.debug("Meural device %s: Setting options on Meural server: %s", self.name, sorted(params))
+        await self.cloud_coordinator.async_apply_device_settings(
+            self.meural_device_id, params
+        )
 
+    @meural_command
     async def async_set_brightness(self, brightness):
         """Change backlight brightness setting."""
         await self.local_meural.send_control_backlight(brightness)
 
+    @meural_command
     async def async_reset_brightness(self):
         """Automatically adjust backlight to room's lighting according to ambient light sensor."""
         await self.local_meural.send_als_calibrate_off()
 
+    @meural_command
     async def async_toggle_informationcard(self):
         """Toggle display of the information card."""
         await self.local_meural.send_key_up()
 
+    @meural_command
     async def async_synchronize(self):
         """Synchronize device with Meural server."""
         _LOGGER.info("Meural device %s: Synchronizing with Meural server", self.name)
         await self.meural.sync_device(self.meural_device_id)
         await self.cloud_coordinator.async_refresh_galleries()
 
+    @meural_command
     async def async_play_random_playlist(self):
         """Pick a random gallery from all available galleries and play it."""
         if not self.local_coordinator.data:
-            _LOGGER.warning("Meural device %s: Play random playlist. No local data available", self.name)
-            return
+            raise HomeAssistantError(
+                f"No data from {self.name} yet, so no playlist can be picked"
+            )
 
         galleries = self.local_coordinator.data.get("galleries", [])
         if not galleries:
-            _LOGGER.warning("Meural device %s: Play random playlist. No galleries available", self.name)
-            return
+            raise HomeAssistantError(f"{self.name} has no playlists loaded")
 
         gallery_status = self.local_coordinator.data.get("gallery_status", {})
         current_gallery_id = str(gallery_status.get("current_gallery", ""))
@@ -586,34 +632,28 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
         await self.local_meural.send_change_gallery(gallery["id"])
         await self._refresh_after_user_action()
 
+    @meural_command
     async def async_load_playlist(self, gallery_id=None, gallery_name=None):
         """Load the latest cloud version of a gallery onto the device."""
         if gallery_id is None and gallery_name is None:
-            _LOGGER.error("Meural device %s: Load playlist. Must provide gallery_id or gallery_name", self.name)
-            return
+            raise ServiceValidationError("Provide either gallery_id or gallery_name")
 
         resolved_id = gallery_id
 
         if resolved_id is None:
             # Look up by name in cloud coordinator data
-            device_galleries = self.cloud_coordinator.data.get("device_galleries", {}).get(self.meural_device_id, [])
-            user_galleries = self.cloud_coordinator.data.get("user_galleries", [])
-            seen_ids: set[int] = set()
-            all_galleries: list[dict] = []
-            for g in device_galleries + user_galleries:
-                if g["id"] not in seen_ids:
-                    seen_ids.add(g["id"])
-                    all_galleries.append(g)
+            all_galleries = self._cloud_galleries()
             match = next((g for g in all_galleries if g["name"] == gallery_name), None)
             if match is None:
-                available_names = [g["name"] for g in all_galleries]
-                _LOGGER.error(
+                _LOGGER.debug(
                     "Meural device %s: Load playlist. Gallery '%s' not found in cloud data. Available galleries: %s",
                     self.name,
                     gallery_name,
-                    available_names,
+                    [g["name"] for g in all_galleries],
                 )
-                return
+                raise ServiceValidationError(
+                    f"Playlist '{gallery_name}' was not found in the Meural account"
+                )
             resolved_id = match["id"]
 
         _LOGGER.info(
@@ -660,13 +700,14 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
             await self.local_meural.send_change_gallery(current_gallery_id)
             await asyncio.sleep(1.0)
             await self.local_coordinator.async_refresh()
-        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+        except (aiohttp.ClientError, asyncio.TimeoutError, HomeAssistantError) as err:
             _LOGGER.warning(
                 "Meural device %s: Error reloading gallery after orientation change: %s",
                 self.name,
                 err,
             )
 
+    @meural_command
     async def async_select_source(self, source: str) -> None:
         """Select playlist to display."""
         # Try local galleries first
@@ -687,26 +728,31 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
             await self._refresh_after_user_action()
             return
 
-        _LOGGER.warning("Meural device %s: Selecting source. Source %s not found", self.name, source)
+        raise ServiceValidationError(
+            f"Playlist '{source}' was not found on {self.name} or in the Meural account"
+        )
 
+    @meural_command
     async def async_media_previous_track(self) -> None:
         """Send previous image command."""
-        if self._meural_device["gestureFlip"]:
+        if self._meural_device.get("gestureFlip"):
             await self.local_meural.send_key_right()
         else:
             await self.local_meural.send_key_left()
         # Refresh immediately to update thumbnail
         await self._refresh_after_user_action()
 
+    @meural_command
     async def async_media_next_track(self) -> None:
         """Send next image command."""
-        if self._meural_device["gestureFlip"]:
+        if self._meural_device.get("gestureFlip"):
             await self.local_meural.send_key_left()
         else:
             await self.local_meural.send_key_right()
         # Refresh immediately to update thumbnail
         await self._refresh_after_user_action()
 
+    @meural_command
     async def async_turn_on(self):
         """Resume Meural frame display."""
         await self.local_meural.send_key_resume()
@@ -715,6 +761,7 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
         # still report sleeping, overriding this update. The 10s poll will confirm.
         self.local_coordinator.set_sleeping_optimistic(False)
 
+    @meural_command
     async def async_turn_off(self):
         """Suspend Meural frame display."""
         await self.local_meural.send_key_suspend()
@@ -722,117 +769,146 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
         self.local_coordinator.set_sleeping_optimistic(True)
         await self._refresh_after_user_action()
 
+    @meural_command
     async def async_media_pause(self):
         """Set duration to 0 (pause), store current duration in pause_duration."""
-        self._pause_duration = self._meural_device["imageDuration"]
-        _LOGGER.info("Meural device %s: Pausing player. Setting image duration on Meural server to 0", self.name)
-        await self.meural.update_device(self.meural_device_id, {"imageDuration": 0})
-        self._meural_device["imageDuration"] = 0
-        self.async_write_ha_state()
+        # Keep the stored duration when already paused: overwriting it with 0
+        # would make the next "play" fall back to the 30-minute default.
+        if current_duration := self._meural_device.get("imageDuration"):
+            self._pause_duration = current_duration
+        _LOGGER.debug("Meural device %s: Pausing player. Setting image duration on Meural server to 0", self.name)
+        await self.cloud_coordinator.async_apply_device_settings(
+            self.meural_device_id, {"imageDuration": 0}
+        )
 
+    @meural_command
     async def async_media_play(self):
         """Restore duration from pause_duration (play). Use duration 1800 if no pause_duration was stored."""
         duration = self._pause_duration or 1800
-        _LOGGER.info("Meural device %s: Unpause player. Setting image duration on Meural server to %s", self.name, duration)
-        await self.meural.update_device(self.meural_device_id, {"imageDuration": duration})
-        self._meural_device["imageDuration"] = duration
-        self.async_write_ha_state()
+        _LOGGER.debug("Meural device %s: Unpause player. Setting image duration on Meural server to %s", self.name, duration)
+        await self.cloud_coordinator.async_apply_device_settings(
+            self.meural_device_id, {"imageDuration": duration}
+        )
 
+    @meural_command
     async def async_set_shuffle(self, shuffle):
         """Enable/disable shuffling."""
-        _LOGGER.info("Meural device %s: Shuffling player. Setting shuffle on Meural server to %s", self.name, shuffle)
-        await self.meural.update_device(self.meural_device_id, {"imageShuffle": shuffle})
-        self._meural_device["imageShuffle"] = shuffle
-        self.async_write_ha_state()
+        _LOGGER.debug("Meural device %s: Shuffling player. Setting shuffle on Meural server to %s", self.name, shuffle)
+        await self.cloud_coordinator.async_apply_device_settings(
+            self.meural_device_id, {"imageShuffle": shuffle}
+        )
 
+    @meural_command
     async def async_play_media(self, media_type, media_id, **kwargs):
         """Play media from media_source."""
         if media_source.is_media_source_id(media_id):
-            sourced_media = await media_source.async_resolve_media(self.hass, media_id)
+            sourced_media = await media_source.async_resolve_media(
+                self.hass, media_id, self.entity_id
+            )
             media_type = sourced_media.mime_type
-            media_id = sourced_media.url
+            if media_type not in SUPPORTED_IMAGE_TYPES:
+                raise ServiceValidationError(
+                    f"{self.name} can only preview JPG and PNG images, not {media_type}"
+                )
+            # Turns a relative Home Assistant media path into a signed,
+            # absolute URL that this integration can download.
+            media_id = async_process_play_media_url(self.hass, sourced_media.url)
 
-            # If media ID is a relative URL, we serve it from HA.
-            if media_id[0] == "/":
-                user = await self.hass.auth.async_get_owner()
-                if user.refresh_tokens:
-                    refresh_token: RefreshToken = list(user.refresh_tokens.values())[0]
-
-                    # Use kwargs so it works both before and after the change in Home Assistant 2022.2
-                    media_id = async_sign_path(
-                        hass=self.hass,
-                        refresh_token_id=refresh_token.id,
-                        path=media_id,
-                        expiration=timedelta(minutes=5)
-                    )
-
-                # Prepend external URL.
-                hass_url = get_url(self.hass, allow_internal=True)
-                media_id = f"{hass_url}{media_id}"
-
-            _LOGGER.info("Meural device %s: Playing media. Media type is %s, previewing image from %s", self.name, media_type, media_id)
+            _LOGGER.debug("Meural device %s: Playing media. Media type is %s, previewing image from media source", self.name, media_type)
             await self.local_meural.send_postcard(media_id, media_type)
 
         # Play gallery (playlist or album) by ID.
         elif media_type in ['playlist']:
+            media_id = str(media_id)
             local_ids = set()
             if self.local_coordinator.data:
                 local_ids = {str(g["id"]) for g in self.local_coordinator.data.get("galleries", [])}
             if media_id in local_ids:
-                _LOGGER.info("Meural device %s: Playing media. Media type is %s, playing local gallery %s via local device", self.name, media_type, media_id)
+                _LOGGER.debug("Meural device %s: Playing media. Media type is %s, playing local gallery %s via local device", self.name, media_type, media_id)
                 await self.local_meural.send_change_gallery(media_id)
             else:
-                _LOGGER.info("Meural device %s: Playing media. Media type is %s, gallery %s not on device, loading via Meural cloud API", self.name, media_type, media_id)
+                _LOGGER.debug("Meural device %s: Playing media. Media type is %s, gallery %s not on device, loading via Meural cloud API", self.name, media_type, media_id)
                 await self.meural.device_load_gallery(self.meural_device_id, media_id)
             await self._refresh_after_user_action()
 
-        # "Preview image from URL.
-        elif media_type in [ 'image/jpg', 'image/png', 'image/jpeg' ]:
-            _LOGGER.info("Meural device %s: Playing media. Media type is %s, previewing image from %s", self.name, media_type, media_id)
+        # Preview image from URL.
+        elif media_type in SUPPORTED_IMAGE_TYPES:
+            _LOGGER.debug("Meural device %s: Playing media. Media type is %s, previewing image from URL", self.name, media_type)
             await self.local_meural.send_postcard(media_id, media_type)
 
-        # Play item (artwork) by ID. Play locally if item is in currently displayed gallery. If not, play using Meural server."""
+        # Play item (artwork) by ID. Play locally if item is in currently displayed gallery. If not, play using Meural server.
         elif media_type in ['item']:
-            if media_id.isdigit():
-                if not self.local_coordinator.data:
-                    _LOGGER.warning("Meural device %s: Playing media. No local data available", self.name)
-                    return
+            media_id = str(media_id)
+            if not media_id.isdigit():
+                raise ServiceValidationError(f"'{media_id}' is not a Meural item ID")
+            if not self.local_coordinator.data:
+                raise HomeAssistantError(
+                    f"No data from {self.name} yet, so the item cannot be shown"
+                )
 
-                gallery_status = self.local_coordinator.data.get("gallery_status", {})
-                currentgallery_id = gallery_status.get("current_gallery")
-                if not currentgallery_id:
-                    _LOGGER.warning("Meural device %s: Playing media. Current gallery not available", self.name)
-                    return
-
+            gallery_status = self.local_coordinator.data.get("gallery_status", {})
+            currentgallery_id = gallery_status.get("current_gallery")
+            currentitems = []
+            if currentgallery_id:
                 currentitems = await self.local_meural.send_get_items_by_gallery(currentgallery_id)
-                in_playlist = next((g["title"] for g in currentitems if g["id"] == media_id), None)
-                if in_playlist is None:
-                    _LOGGER.info("Meural device %s: Playing media. Item %s is not in current gallery, trying to display via Meural server", self.name, media_id)
-                    try:
-                        await self.meural.device_load_item(self.meural_device_id, media_id)
-                    except (aiohttp.ClientError, asyncio.TimeoutError, KeyError) as err:
-                        _LOGGER.error("Meural device %s: Playing media. Error while trying to display %s item %s via Meural server: %s", self.name, media_type, media_id, err, exc_info=True)
-                        return
-                else:
-                    current_gallery_name = gallery_status.get("current_gallery_name", "")
-                    _LOGGER.info("Meural device %s: Playing media. Item %s is in current gallery %s, trying to display via local device", self.name, media_id, current_gallery_name)
-                    await self.local_meural.send_change_item(media_id)
-                # Refresh immediately to update thumbnail
-                await self._refresh_after_user_action()
+            in_playlist = any(str(g.get("id")) == media_id for g in currentitems)
+            if in_playlist:
+                _LOGGER.debug("Meural device %s: Playing media. Item %s is in the current gallery, displaying via local device", self.name, media_id)
+                await self.local_meural.send_change_item(media_id)
             else:
-                _LOGGER.error("Meural device %s: Playing media. ID %s is not an item", self.name, media_id)
+                _LOGGER.debug("Meural device %s: Playing media. Item %s is not in current gallery, displaying via Meural server", self.name, media_id)
+                await self.meural.device_load_item(self.meural_device_id, media_id)
+            # Refresh immediately to update thumbnail
+            await self._refresh_after_user_action()
 
         # This is an unsupported media type.
         else:
-            _LOGGER.error("Meural device %s: Playing media. Does not support displaying this %s media with ID %s", self.name, media_type, media_id)
+            raise ServiceValidationError(
+                f"{self.name} cannot display media of type '{media_type}'"
+            )
 
+    @meural_command
     async def async_preview_image(self, content_url, content_type):
         """Preview image from URL."""
-        if content_type in [ 'image/jpg', 'image/png', 'image/jpeg' ]:
-            _LOGGER.info("Meural device %s: Previewing image. Media type is %s, previewing image from %s", self.name, content_type, content_url)
-            await self.local_meural.send_postcard(content_url, content_type)
-        else:
-            _LOGGER.error("Meural device %s: Previewing image. Does not support media type %s", self.name, content_type)
+        if content_type not in SUPPORTED_IMAGE_TYPES:
+            raise ServiceValidationError(
+                f"{self.name} can only preview JPG and PNG images, not {content_type}"
+            )
+        _LOGGER.debug("Meural device %s: Previewing image. Media type is %s", self.name, content_type)
+        await self.local_meural.send_postcard(content_url, content_type)
+
+    async def _async_gallery_fallback_thumbnail(self, gallery_id: Any) -> str | None:
+        """Return the first item's image for a gallery the cloud lists without a cover.
+
+        Looked up once per gallery and cached; a failure only costs the
+        thumbnail, never the whole media browser.
+        """
+        key = str(gallery_id)
+        if key in self._gallery_thumbnails:
+            return self._gallery_thumbnails[key]
+        try:
+            album_items = await self.local_meural.send_get_items_by_gallery(gallery_id)
+            if not album_items:
+                return None
+            first_item = await self.meural.get_item(album_items[0]["id"])
+            thumb = first_item["image"]
+        except (
+            aiohttp.ClientError,
+            asyncio.TimeoutError,
+            KeyError,
+            IndexError,
+            TypeError,
+            HomeAssistantError,
+        ) as err:
+            _LOGGER.warning(
+                "Meural device %s: Browsing media. Could not fetch a thumbnail for gallery %s: %s",
+                self.name,
+                gallery_id,
+                err,
+            )
+            return None
+        self._gallery_thumbnails[key] = thumb
+        return thumb
 
     async def async_browse_media(self, media_content_type=None, media_content_id=None):
         """Implement the websocket media browsing helper."""
@@ -867,7 +943,7 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
             response = await media_source.async_browse_media(
                 self.hass,
                 media_content_id,
-                content_filter=lambda item: item.media_content_type in ('image/jpg', 'image/png', 'image/jpeg')
+                content_filter=lambda item: item.media_content_type in SUPPORTED_IMAGE_TYPES
             )
             return response
 
@@ -891,41 +967,21 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
                 await self.cloud_coordinator.async_refresh_galleries()
 
             local_galleries = self.local_coordinator.data.get("galleries", [])
-            device_galleries = self.cloud_coordinator.data.get("device_galleries", {}).get(self.meural_device_id, [])
-            user_galleries = self.cloud_coordinator.data.get("user_galleries", [])
+            covers = {
+                str(g["id"]): g.get("cover") for g in self._cloud_galleries()
+            }
 
-            # Combine device and user galleries
-            remote_galleries = device_galleries.copy()
-            for x in user_galleries:
-                if x not in remote_galleries:
-                    remote_galleries.append(x)
-
-            _LOGGER.info("Meural device %s: Browsing media. Has %d local galleries, %d remote galleries", self.name, len(local_galleries), len(remote_galleries))
+            _LOGGER.debug("Meural device %s: Browsing media. Has %d local galleries, %d remote galleries", self.name, len(local_galleries), len(covers))
 
             for g in local_galleries:
-                thumb = next((h["cover"] for h in remote_galleries if h["id"] == int(g["id"])), None)
+                thumb = covers.get(str(g["id"]))
                 if thumb is None and (int(g["id"]) > SD_CARD_FOLDER_MAX_ID):
-                    _LOGGER.debug("Meural device %s: Browsing media. Gallery %s misses thumbnail, getting gallery items", self.name, g["id"])
-                    album_items = await self.local_meural.send_get_items_by_gallery(g["id"])
-                    if album_items:
-                        _LOGGER.info("Meural device %s: Browsing media. Replacing missing thumbnail of gallery %s with first gallery item image. Getting information from Meural server for item %s", self.name, g["id"], album_items[0]["id"])
-                        try:
-                            first_item = await self.meural.get_item(album_items[0]["id"])
-                            thumb = first_item["image"]
-                        except (aiohttp.ClientError, asyncio.TimeoutError, KeyError) as err:
-                            _LOGGER.warning(
-                                "Meural device %s: Browsing media. Could not fetch thumbnail for gallery %s item %s from Meural cloud: %s",
-                                self.name,
-                                g["id"],
-                                album_items[0]["id"],
-                                err,
-                            )
-                _LOGGER.debug("Meural device %s: Browsing media. Thumbnail image for gallery %s is %s", self.name, g["id"], thumb)
+                    thumb = await self._async_gallery_fallback_thumbnail(g["id"])
 
                 response.children.append(BrowseMedia(
                     title=g["name"],
-                    media_class=MediaType.PLAYLIST,
-                    media_content_id=g["id"],
+                    media_class=MediaClass.PLAYLIST,
+                    media_content_id=str(g["id"]),
                     media_content_type=MediaType.PLAYLIST,
                     can_play=True,
                     can_expand=False,
@@ -937,7 +993,7 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
             for g in self._cloud_only_galleries():
                 response.children.append(BrowseMedia(
                     title=g["name"],
-                    media_class=MediaType.PLAYLIST,
+                    media_class=MediaClass.PLAYLIST,
                     media_content_id=str(g["id"]),
                     media_content_type=MediaType.PLAYLIST,
                     can_play=True,
@@ -948,7 +1004,6 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
             return response
 
         else:
-            _LOGGER.error("Meural device %s: Browsing media. Media not found, media_content_type is %s, media_content_id is %s", self.name, media_content_type, media_content_id)
             raise BrowseError(
                 f"Media not found: {media_content_type} / {media_content_id}"
             )

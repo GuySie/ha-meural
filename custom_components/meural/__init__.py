@@ -90,6 +90,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass,
             device,
             async_get_clientsession(hass),
+            entry,
         )
         await local_coordinator.async_config_entry_first_refresh()
         local_coordinators[str(device["id"])] = local_coordinator

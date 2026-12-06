@@ -11,9 +11,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `manifest.json` now declares `categories` (`media_entertainment`) and `connectivity` (`cloud`, `network`), so the Home Assistant Marketplace can list and filter the integration.
 - `hacs.json` now declares the minimum supported Home Assistant version (2026.8.0), so HACS doesn't offer this release to older installs.
 
+### Fixed
+- After all Canvases had been asleep, the cloud poll stayed on its 1-hour schedule for up to an hour after one woke up. Waking a Canvas now refreshes cloud data right away and returns to the 60-second schedule.
+- Turning a Canvas on no longer flickers back to "off" when a poll lands while it is still waking up (30-second grace period after the wake command).
+- A local Canvas command that the Canvas rejects (`"status": "fail"`) is now reported as an error instead of being treated as success.
+- `meural.preview_image` and playing an image no longer upload an error page to the Canvas when the image download fails, and no longer report success when the Canvas rejects the upload. Both steps now have a timeout.
+- Playing media-source items and local media now works with Home Assistant's signed URLs for any media path, and passes the entity ID when resolving media (omitting it is deprecated).
+- Failed actions (unreachable Canvas, cloud timeout, unknown playlist, unsupported image type) now show a readable error in Home Assistant instead of "Unknown error" with a traceback, or silently doing nothing.
+- A WAF/rate-limit block while fetching the current artwork's details no longer raises an unhandled error on every poll; the lookup is retried at most once a minute and logged once per outage.
+- "Already configured" and "wrong account" during sign-in were shown as "Unexpected error". Reauthenticating through the mobile sign-in with different capitalisation of the email address is no longer rejected as the wrong account, and the same account can no longer be added twice that way.
+- NETGEAR's "set a new password" challenge is no longer presented as a verification-code prompt (the entered code would have been submitted as the new account password). Sign-in now stops with an error; complete the password change at NETGEAR first.
+- A Canvas that has never been online (no local IP yet) no longer breaks setup of the whole account.
+- The "Last Seen by Cloud" sensor no longer fails when the cloud returns no status or a timestamp without a timezone.
+- Pausing an already paused Canvas no longer overwrites the remembered image duration, so "play" restores the right value.
+- Entities no longer keep listening to a coordinator if adding them to Home Assistant is aborted.
+- Background tasks (gallery refresh, artwork lookups) are now tied to the config entry and cancelled on unload.
+
 ### Changed
 - The media player opts in to in-place entity ID changes (Home Assistant 2026.11+): renaming its entity ID no longer removes and re-adds the entity.
 - The README's install steps are hidden in the Home Assistant Marketplace, which shows its own install button; GitHub shows the README as before.
+- The media player's availability now follows the local connection to the Canvas only. A Meural cloud outage no longer marks a reachable Canvas as unavailable.
+- Pause, play, shuffle and `meural.set_device_option` update the other entities of the same Canvas (duration, shuffle, etc.) immediately.
+- Media browser playlists use the playlist media class; playlist thumbnails are cached instead of being looked up through the cloud on every browse.
+- The integration now declares its `http` dependency and `media_source` after-dependency in `manifest.json`.
+- Email addresses and NETGEAR challenge parameter values are no longer written to the log. Routine cloud request failures are logged at debug level by the client; the coordinator reports them once.
+- The preview upload sets its multipart filename explicitly (same request as before; avoids an aiohttp 4 behaviour change).
+- Coordinators are created with their config entry passed explicitly.
+- `hassfest` workflow updated to `actions/checkout@v4`.
 
 ## [2.5.0] - 2026-08-19
 

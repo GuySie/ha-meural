@@ -11,7 +11,7 @@ from typing import Any
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import (
@@ -20,12 +20,25 @@ from .const import (
     GALLERY_UPDATE_INTERVAL,
     LOCAL_UPDATE_INTERVAL,
 )
-from .netgear_auth import AuthenticationBlocked, CannotConnect, InvalidAuth
-from .pymeural import DeviceTurnedOff, LocalMeural, PyMeural
+from .netgear_auth import InvalidAuth, MeuralAuthError
+from .pymeural import DeviceTurnedOff, LocalCommandError, LocalMeural, PyMeural
 
 _LOGGER = logging.getLogger(__name__)
 
 LOCAL_FAILURE_WARNING_THRESHOLD = 3
+
+# After an optimistic wake-up, how long to ignore the Canvas still reporting
+# "sleeping". It needs several seconds to wake, and a poll landing in that
+# window would otherwise flip the entities back to off and then on again.
+WAKE_GRACE_PERIOD = 30
+
+# Errors that mean "the Canvas could not be reached or refused the request".
+LOCAL_REQUEST_ERRORS = (
+    DeviceTurnedOff,
+    LocalCommandError,
+    aiohttp.ClientError,
+    asyncio.TimeoutError,
+)
 
 
 def _normalize_backlight(value: Any) -> int | None:
@@ -67,6 +80,7 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             hass,
             _LOGGER,
             name="Meural Cloud",
+            config_entry=entry,
             update_interval=self._update_interval,
         )
 
@@ -99,7 +113,23 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 new_interval.total_seconds(),
                 awake_count,
             )
+            speeding_up = (
+                self.update_interval is not None
+                and new_interval < self.update_interval
+            )
             self.update_interval = new_interval
+            if speeding_up and self.data is not None:
+                # Changing update_interval does not reschedule the poll that is
+                # already queued, which can be up to an hour away after all
+                # devices were asleep. Refresh now; that also reschedules at
+                # the new interval.
+                self._create_background_task(
+                    self.async_request_refresh(), "meural cloud refresh after wake"
+                )
+
+    def _create_background_task(self, coro: Any, name: str) -> None:
+        """Run a coroutine as a task that is cancelled when the entry unloads."""
+        self.entry.async_create_background_task(self.hass, coro, name)
 
     def notify_sleep_state_changed(self) -> None:
         """Called when a local coordinator's sleep state may have changed."""
@@ -108,17 +138,30 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_apply_device_setting(
         self, device_id: str, key: str, value: Any
     ) -> None:
-        """Write a cloud-backed device setting and reflect it optimistically.
+        """Write one cloud-backed device setting (see async_apply_device_settings)."""
+        await self.async_apply_device_settings(device_id, {key: value})
 
-        Patches the coordinator's cached device data immediately so entities
-        show the new value without waiting for the next poll to confirm it.
+    async def async_apply_device_settings(
+        self, device_id: str, settings: dict[str, Any]
+    ) -> None:
+        """Write cloud-backed device settings and reflect them optimistically.
+
+        Patches the coordinator's cached device data immediately so every
+        entity of the device shows the new values without waiting for the next
+        poll to confirm them.
         """
-        await self.meural.update_device(device_id, {key: value})
+        try:
+            await self.meural.update_device(device_id, settings)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            raise HomeAssistantError(
+                f"Could not change the Canvas setting through the Meural cloud: "
+                f"{str(err) or type(err).__name__}"
+            ) from err
 
         if self.data:
             device = self.data.get("devices", {}).get(device_id)
             if device is not None:
-                device[key] = value
+                device.update(settings)
                 self.async_set_updated_data(self.data)
 
     @property
@@ -163,9 +206,7 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 len(user_galleries),
             )
         except (
-            InvalidAuth,
-            CannotConnect,
-            AuthenticationBlocked,
+            MeuralAuthError,
             aiohttp.ClientError,
             asyncio.TimeoutError,
         ) as err:
@@ -194,7 +235,9 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             # Schedule a background gallery refresh if data is stale
             if self.galleries_stale:
-                self.hass.async_create_task(self.async_refresh_galleries())
+                self._create_background_task(
+                    self.async_refresh_galleries(), "meural gallery refresh"
+                )
 
             return {
                 "devices": devices_by_id,
@@ -209,8 +252,7 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "Authentication failed. Please reauthenticate."
             ) from err
         except (
-            CannotConnect,
-            AuthenticationBlocked,
+            MeuralAuthError,
             aiohttp.ClientError,
             asyncio.TimeoutError,
         ) as err:
@@ -234,19 +276,23 @@ class LocalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         hass: HomeAssistant,
         device: dict[str, Any],
         session: aiohttp.ClientSession,
+        entry: ConfigEntry | None = None,
     ) -> None:
         """Initialize the coordinator."""
         self.device = device
         self.device_id = str(device["id"])
         self.local_meural = LocalMeural(device, session)
         self._sleeping = True
+        self._wake_grace_until = 0.0
         self._local_failure_count = 0
+        self._unexpected_error_logged = False
         self.cloud_coordinator: CloudDataUpdateCoordinator | None = None
 
         super().__init__(
             hass,
             _LOGGER,
             name=f"Meural Local {device['alias']}",
+            config_entry=entry,
             update_interval=timedelta(seconds=LOCAL_UPDATE_INTERVAL),
         )
 
@@ -271,6 +317,9 @@ class LocalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def set_sleeping_optimistic(self, sleeping: bool) -> None:
         """Set sleep state optimistically and notify all subscribed entities."""
         self._sleeping = sleeping
+        self._wake_grace_until = (
+            0.0 if sleeping else time.monotonic() + WAKE_GRACE_PERIOD
+        )
         if self.cloud_coordinator is not None:
             self.cloud_coordinator.notify_sleep_state_changed()
         self.async_update_listeners()
@@ -287,7 +336,7 @@ class LocalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             backlight = _normalize_backlight(
                 await self.local_meural.send_get_backlight()
             )
-        except (DeviceTurnedOff, aiohttp.ClientError, asyncio.TimeoutError):
+        except LOCAL_REQUEST_ERRORS:
             backlight = None
 
         return backlight if backlight is not None else _normalize_backlight(fallback)
@@ -318,6 +367,7 @@ class LocalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._local_failure_count,
             )
             self._local_failure_count = 0
+        self._unexpected_error_logged = False
 
     def _cached_data_after_connection_failure(self, err: Exception) -> dict[str, Any]:
         """Return cached data briefly, then mark the local coordinator unavailable."""
@@ -358,7 +408,14 @@ class LocalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             # Get sleep status
             prev_sleeping = self._sleeping
-            self._sleeping = await self.local_meural.send_get_sleep()
+            sleeping = await self.local_meural.send_get_sleep()
+            if not sleeping:
+                self._wake_grace_until = 0.0
+            elif time.monotonic() < self._wake_grace_until:
+                # Just woken optimistically and still waking up: keep showing
+                # it as awake rather than flickering back to off.
+                sleeping = False
+            self._sleeping = sleeping
             if prev_sleeping != self._sleeping and self.cloud_coordinator is not None:
                 self.cloud_coordinator.notify_sleep_state_changed()
 
@@ -379,7 +436,7 @@ class LocalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     system_info = await self.local_meural.send_get_system()
                     fields = self._parse_system_fields(system_info)
                     system_backlight = system_info.get("backlight")
-                except (aiohttp.ClientError, asyncio.TimeoutError):
+                except LOCAL_REQUEST_ERRORS:
                     pass  # Fall back to cached values initialized above
                 backlight = await self._async_get_backlight(
                     system_backlight, cached.get("backlight")
@@ -413,7 +470,7 @@ class LocalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 system_info = await self.local_meural.send_get_system()
                 fields = self._parse_system_fields(system_info)
                 system_backlight = system_info.get("backlight")
-            except (aiohttp.ClientError, asyncio.TimeoutError):
+            except LOCAL_REQUEST_ERRORS:
                 pass
 
             backlight = await self._async_get_backlight(
@@ -429,7 +486,7 @@ class LocalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 **fields,
             }
 
-        except (DeviceTurnedOff, aiohttp.ClientError, asyncio.TimeoutError) as err:
+        except LOCAL_REQUEST_ERRORS as err:
             # Network or connection error - preserve last known sleeping state to avoid
             # flickering between STATE_PLAYING and STATE_OFF on transient failures.
             # DeviceTurnedOff (ClientConnectorError) is also transient - the local web
@@ -437,11 +494,13 @@ class LocalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # device temporarily dropped off the network, not that it is genuinely sleeping.
             return self._cached_data_after_connection_failure(err)
         except Exception:
-            # Unexpected error
-            _LOGGER.exception(
-                "Unexpected error updating Meural local device %s",
-                self.device.get("alias", self.device_id),
-            )
+            # Unexpected error. Log the traceback once, not on every 10s poll.
+            if not self._unexpected_error_logged:
+                self._unexpected_error_logged = True
+                _LOGGER.exception(
+                    "Unexpected error updating Meural local device %s",
+                    self.device.get("alias", self.device_id),
+                )
             # Don't fail integration, just return last known data
             return self.data or {
                 "sleeping": True,

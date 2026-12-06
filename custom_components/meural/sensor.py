@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -233,7 +233,11 @@ class MeuralLastSeenSensor(MeuralCloudSensorBase):
         device = self.coordinator.data.get("devices", {}).get(str(self._device["id"]))
         if not device:
             return None
-        raw = device.get("frameStatus", {}).get("lastSeen")
+        raw = (device.get("frameStatus") or {}).get("lastSeen")
         if not raw:
             return None
-        return parse_datetime(raw)
+        last_seen = parse_datetime(str(raw))
+        if last_seen is not None and last_seen.tzinfo is None:
+            # Timestamp sensors must carry a timezone; the cloud reports UTC.
+            last_seen = last_seen.replace(tzinfo=UTC)
+        return last_seen

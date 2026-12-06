@@ -159,6 +159,111 @@ class LocalMeuralRequestTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(changed)
         self.assertEqual("Renamed Canvas", client.device["alias"])
 
+    async def test_failed_command_status_raises(self) -> None:
+        session = FakeSession(
+            FakeResponse({"status": "fail", "response": "unknown gallery"})
+        )
+        client = pymeural.LocalMeural(
+            {"localIp": "192.0.2.10", "alias": "Test Canvas"}, session
+        )
+
+        with self.assertRaises(pymeural.LocalCommandError):
+            await client.send_change_gallery(123)
+
+    async def test_passed_command_status_returns_response(self) -> None:
+        session = FakeSession(FakeResponse({"status": "pass", "response": "ok"}))
+        client = pymeural.LocalMeural(
+            {"localIp": "192.0.2.10", "alias": "Test Canvas"}, session
+        )
+
+        self.assertEqual("ok", await client.send_key_right())
+
+    def test_device_without_local_ip_does_not_break_setup(self) -> None:
+        client = pymeural.LocalMeural({"alias": "Never Online"}, FakeSession())
+
+        self.assertEqual("", client.ip)
+
+
+class PostcardResponse:
+    """Minimal download/upload response for postcard tests."""
+
+    def __init__(self, status: int = 200, body: bytes = b"", text: str = "") -> None:
+        self.status = status
+        self._body = body
+        self._text = text
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback) -> None:
+        return None
+
+    async def read(self) -> bytes:
+        return self._body
+
+    async def text(self) -> str:
+        return self._text
+
+
+class PostcardSession:
+    """Serve one image download and capture the upload to the Canvas."""
+
+    def __init__(self, download: PostcardResponse, upload: PostcardResponse) -> None:
+        self.download = download
+        self.upload = upload
+        self.posts: list[dict[str, Any]] = []
+
+    def get(self, url: str, **kwargs: Any) -> PostcardResponse:
+        return self.download
+
+    def post(self, url: str, **kwargs: Any) -> PostcardResponse:
+        self.posts.append({"url": url, **kwargs})
+        return self.upload
+
+
+class LocalMeuralPostcardTest(unittest.IsolatedAsyncioTestCase):
+    """A preview that cannot be shown must fail instead of reporting success."""
+
+    DEVICE = {"localIp": "192.0.2.10", "alias": "Test Canvas"}
+
+    async def test_postcard_uploads_downloaded_image(self) -> None:
+        session = PostcardSession(
+            PostcardResponse(body=b"image-bytes"),
+            PostcardResponse(text='{"status": "pass", "response": "ok"}'),
+        )
+        client = pymeural.LocalMeural(self.DEVICE, session)
+
+        await client.send_postcard("https://example.test/a.jpg?sig=secret", "image/jpg")
+
+        self.assertEqual(1, len(session.posts))
+        self.assertEqual("http://192.0.2.10/remote/postcard", session.posts[0]["url"])
+        self.assertEqual("close", session.posts[0]["headers"]["Connection"])
+
+    async def test_postcard_download_error_is_not_uploaded(self) -> None:
+        session = PostcardSession(
+            PostcardResponse(status=404, body=b"<html>Not found</html>"),
+            PostcardResponse(text='{"status": "pass", "response": "ok"}'),
+        )
+        client = pymeural.LocalMeural(self.DEVICE, session)
+
+        with self.assertRaises(pymeural.LocalCommandError) as raised:
+            await client.send_postcard(
+                "https://example.test/a.jpg?sig=secret", "image/jpeg"
+            )
+
+        self.assertEqual([], session.posts)
+        self.assertNotIn("secret", str(raised.exception))
+
+    async def test_postcard_rejected_by_canvas_raises(self) -> None:
+        session = PostcardSession(
+            PostcardResponse(body=b"image-bytes"),
+            PostcardResponse(text='{"status": "fail", "response": "bad image"}'),
+        )
+        client = pymeural.LocalMeural(self.DEVICE, session)
+
+        with self.assertRaises(pymeural.LocalCommandError):
+            await client.send_postcard("https://example.test/a.png", "image/png")
+
 
 if __name__ == "__main__":
     unittest.main()
