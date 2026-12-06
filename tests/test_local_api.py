@@ -178,6 +178,15 @@ class LocalMeuralRequestTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual("ok", await client.send_key_right())
 
+    async def test_answer_without_response_key_is_not_a_canvas(self) -> None:
+        session = FakeSession(FakeResponse({"hello": "from a router"}))
+        client = pymeural.LocalMeural(
+            {"localIp": "192.0.2.10", "alias": "Test Canvas"}, session
+        )
+
+        with self.assertRaises(pymeural.LocalResponseError):
+            await client.send_get_sleep()
+
     def test_device_without_local_ip_does_not_break_setup(self) -> None:
         client = pymeural.LocalMeural({"alias": "Never Online"}, FakeSession())
 
@@ -198,8 +207,13 @@ class PostcardResponse:
     async def __aexit__(self, exc_type, exc, traceback) -> None:
         return None
 
-    async def read(self) -> bytes:
-        return self._body
+    @property
+    def content(self) -> Self:
+        return self
+
+    async def iter_chunked(self, size: int):
+        for start in range(0, len(self._body), size):
+            yield self._body[start : start + size]
 
     async def text(self) -> str:
         return self._text
@@ -253,6 +267,39 @@ class LocalMeuralPostcardTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([], session.posts)
         self.assertNotIn("secret", str(raised.exception))
+
+    async def test_postcard_error_hides_url_credentials(self) -> None:
+        session = PostcardSession(
+            PostcardResponse(status=404),
+            PostcardResponse(text='{"status": "pass", "response": "ok"}'),
+        )
+        client = pymeural.LocalMeural(self.DEVICE, session)
+
+        with self.assertRaises(pymeural.LocalCommandError) as raised:
+            await client.send_postcard(
+                "http://admin:s3cret@camera.test/snap.jpg?token=abc", "image/jpeg"
+            )
+
+        message = str(raised.exception)
+        self.assertNotIn("s3cret", message)
+        self.assertNotIn("abc", message)
+        self.assertIn("camera.test/snap.jpg", message)
+
+    async def test_postcard_refuses_oversized_download(self) -> None:
+        session = PostcardSession(
+            PostcardResponse(body=b"x" * 2048),
+            PostcardResponse(text='{"status": "pass", "response": "ok"}'),
+        )
+        client = pymeural.LocalMeural(self.DEVICE, session)
+        original = pymeural.POSTCARD_MAX_BYTES
+        pymeural.POSTCARD_MAX_BYTES = 1024
+        try:
+            with self.assertRaises(pymeural.LocalCommandError):
+                await client.send_postcard("https://example.test/a.png", "image/png")
+        finally:
+            pymeural.POSTCARD_MAX_BYTES = original
+
+        self.assertEqual([], session.posts)
 
     async def test_postcard_rejected_by_canvas_raises(self) -> None:
         session = PostcardSession(

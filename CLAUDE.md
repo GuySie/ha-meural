@@ -57,6 +57,9 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 - When a device wakes (interval drops from 3600s to 60s) it requests an immediate refresh: assigning `update_interval` does not reschedule the already-queued poll
 - `async_apply_device_settings()` (and the single-key `async_apply_device_setting()`): writes cloud-backed settings via `PyMeural.update_device()` then optimistically patches the cached device dict and calls `async_set_updated_data()`; a connection error/timeout is raised as `HomeAssistantError`. Used by the number, select, and switch entities and by the media player's pause/play/shuffle/`set_device_option`, so all entities of a device update together
 - Background tasks go through `entry.async_create_background_task()` so they are cancelled on unload
+- `_recent_writes`: settings written during an in-flight poll are re-applied to that poll's result, so a stale response cannot undo an optimistic write
+- A failed gallery refresh is retried by the regular poll only after `GALLERY_RETRY_DELAY` (5 min)
+- `request_refresh_for_unreachable_device()`: called by a local coordinator on its 3rd consecutive failure and every 30 failures after, because only the cloud knows a Canvas's new IP
 
 **LocalDataUpdateCoordinator** (`coordinator.py:229-450`):
 - Polls local device API every 10 seconds
@@ -67,6 +70,7 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 - Preserves last known sleep state on transient connection failures (no flickering)
 - After an optimistic wake (`set_sleeping_optimistic(False)`), a "still sleeping" report is ignored for `WAKE_GRACE_PERIOD` (30s) while the Canvas wakes up
 - An unexpected (non-connection) error is logged with traceback once, not on every poll
+- Three kinds of bad local answer: connection errors and `LocalResponseError` (answer is not JSON / not Canvas-shaped, e.g. another device on the old IP) count toward unavailability; `LocalCommandError` (`"status": "fail"`) on a poll keeps the Canvas available with cached data
 - Returns cached data when device is unreachable
 
 ### Core Components
@@ -80,7 +84,7 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 
 **NetgearAuthenticator** (`netgear_auth.py`):
 - Handles password and OTP/MFA Cognito challenges interactively through the config flow
-- Challenges in `UNSUPPORTED_CHALLENGES` (`NEW_PASSWORD_REQUIRED`) are never offered as a code prompt; they raise `InvalidAuth` (the answer would be set as the new account password)
+- Challenges in `UNSUPPORTED_CHALLENGES` (`NEW_PASSWORD_REQUIRED`) are never offered as a code prompt; they raise `AccountActionRequired` (an `InvalidAuth`), which the config flow turns into the `account_action_required` abort (the answer would be set as the new account password)
 - Exchanges the Cognito access token for Meural access, ID, and refresh tokens
 - Refreshes Meural access tokens through NETGEAR Accounts without repeating password login
 - Reuses a persistent trust identifier and never uses the stored password for background refresh
@@ -98,6 +102,8 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 - Local device API client for Canvas web server (http://DEVICE-IP/remote/)
 - Controls device directly without cloud dependency
 - Handles device sleep/wake detection
+- Raises `LocalResponseError` when the answer is not a Canvas-shaped JSON object
+- `send_postcard()` fetches whatever URL it is given (local cameras are a main use), capped at `POSTCARD_MAX_BYTES`; URLs are passed through `_redact_url()` before logging
 - Raises `LocalCommandError` when the Canvas answers `"status": "fail"`, and from `send_postcard()` when the image download fails, is empty, or the Canvas rejects the upload
 
 **MeuralBacklightLight** (`light.py`):
@@ -118,7 +124,7 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 - Coordinates between cloud and local data sources
 - `available` follows the local coordinator only; a cloud outage does not make a reachable Canvas unavailable
 - Coordinator listeners are registered in `async_added_to_hass`; registering local coordinators with the cloud coordinator is done by `__init__.py`, not the entity
-- Current-item metadata lookups through the cloud are retried at most every 60s after a failure (`ITEM_FETCH_RETRY_DELAY`)
+- A failed current-item metadata lookup is retried at most every 60s for that item (`ITEM_FETCH_RETRY_DELAY`); a different item is looked up immediately
 - Registers custom services (set_brightness, preview_image, set_device_option, etc.)
 - Detects physical device rotation via gsensor changes when orientationMatch is enabled
 - Reloads current gallery after orientation change to force `current_item` update (local API limitation)

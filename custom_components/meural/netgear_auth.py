@@ -76,6 +76,10 @@ class InvalidAuth(MeuralAuthError):
     """The Netgear or Meural credentials/session are invalid."""
 
 
+class AccountActionRequired(InvalidAuth):
+    """NETGEAR requires an account action that cannot be completed here."""
+
+
 class InvalidChallenge(InvalidAuth):
     """The supplied authentication challenge response is invalid or expired."""
 
@@ -258,7 +262,7 @@ class NetgearAuthenticator:
                     "the Meural app first, then try again",
                     challenge_name,
                 )
-                raise InvalidAuth(
+                raise AccountActionRequired(
                     f"NETGEAR requires {challenge_name}, which must be completed "
                     "at NETGEAR before signing in here"
                 )

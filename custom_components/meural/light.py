@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from typing import Any
 
 from homeassistant.components.light import (
@@ -16,11 +17,15 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, LOCAL_UPDATE_INTERVAL
 from .coordinator import CloudDataUpdateCoordinator, LocalDataUpdateCoordinator
 from .entity import MeuralDeviceInfoMixin, meural_command
 
 _LOGGER = logging.getLogger(__name__)
+
+# How long a just-set brightness is shown while the Canvas has not reported it
+# back yet; a poll that was already in flight still carries the old value.
+BRIGHTNESS_OPTIMISTIC_TIMEOUT = LOCAL_UPDATE_INTERVAL * 3
 
 
 async def async_setup_entry(
@@ -66,10 +71,16 @@ class MeuralBacklightLight(
         self._attr_name = f"{device['alias']} Backlight"
         self._attr_unique_id = f"{device['id']}_backlight"
         self._optimistic_brightness: int | None = None
+        self._optimistic_until = 0.0
 
     def _handle_coordinator_update(self) -> None:
-        """Clear optimistic brightness once coordinator confirms the new value."""
-        self._optimistic_brightness = None
+        """Clear optimistic brightness once the Canvas reports the new value."""
+        if self._optimistic_brightness is not None and (
+            self._meural_brightness()
+            == round(self._optimistic_brightness * 100 / 255)
+            or time.monotonic() >= self._optimistic_until
+        ):
+            self._optimistic_brightness = None
         super()._handle_coordinator_update()
 
     def _meural_brightness(self) -> int | None:
@@ -121,6 +132,7 @@ class MeuralBacklightLight(
                 meural_brightness
             )
             self._optimistic_brightness = ha_brightness
+            self._optimistic_until = time.monotonic() + BRIGHTNESS_OPTIMISTIC_TIMEOUT
             self.async_write_ha_state()
 
     @meural_command

@@ -14,13 +14,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - After all Canvases had been asleep, the cloud poll stayed on its 1-hour schedule for up to an hour after one woke up. Waking a Canvas now refreshes cloud data right away and returns to the 60-second schedule.
 - Turning a Canvas on no longer flickers back to "off" when a poll lands while it is still waking up (30-second grace period after the wake command).
-- A local Canvas command that the Canvas rejects (`"status": "fail"`) is now reported as an error instead of being treated as success.
+- A local Canvas command that the Canvas rejects (`"status": "fail"`) is now reported as an error instead of being treated as success. A rejected status poll keeps the Canvas available with its last known state.
+- When another device answers on a Canvas's old IP address (or the Canvas returns something unreadable), the Canvas now becomes unavailable instead of showing its last state forever.
+- A Canvas that stops answering locally now triggers a cloud refresh to pick up a changed IP address, instead of waiting up to an hour for the next cloud poll while everything is asleep.
+- A setting changed while a cloud poll was in flight (switches, pause, shuffle, duration) no longer snaps back to the old value until the next poll. The backlight slider no longer snaps back either.
+- A failed playlist refresh is retried after 5 minutes instead of on every 60-second poll.
+- Image previews: credentials in the image URL (`user:password@`) are no longer shown in errors or the log, and downloads are limited to 50 MB.
 - `meural.preview_image` and playing an image no longer upload an error page to the Canvas when the image download fails, and no longer report success when the Canvas rejects the upload. Both steps now have a timeout.
 - Playing media-source items and local media now works with Home Assistant's signed URLs for any media path, and passes the entity ID when resolving media (omitting it is deprecated).
 - Failed actions (unreachable Canvas, cloud timeout, unknown playlist, unsupported image type) now show a readable error in Home Assistant instead of "Unknown error" with a traceback, or silently doing nothing.
 - A WAF/rate-limit block while fetching the current artwork's details no longer raises an unhandled error on every poll; the lookup is retried at most once a minute and logged once per outage.
 - "Already configured" and "wrong account" during sign-in were shown as "Unexpected error". Reauthenticating through the mobile sign-in with different capitalisation of the email address is no longer rejected as the wrong account, and the same account can no longer be added twice that way.
-- NETGEAR's "set a new password" challenge is no longer presented as a verification-code prompt (the entered code would have been submitted as the new account password). Sign-in now stops with an error; complete the password change at NETGEAR first.
+- NETGEAR's "set a new password" challenge is no longer presented as a verification-code prompt (the entered code would have been submitted as the new account password). Sign-in now stops with a message explaining that the account must be updated at NETGEAR first.
 - A Canvas that has never been online (no local IP yet) no longer breaks setup of the whole account.
 - The "Last Seen by Cloud" sensor no longer fails when the cloud returns no status or a timestamp without a timezone.
 - Pausing an already paused Canvas no longer overwrites the remembered image duration, so "play" restores the right value.

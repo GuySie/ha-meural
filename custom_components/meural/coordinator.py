@@ -21,7 +21,13 @@ from .const import (
     LOCAL_UPDATE_INTERVAL,
 )
 from .netgear_auth import InvalidAuth, MeuralAuthError
-from .pymeural import DeviceTurnedOff, LocalCommandError, LocalMeural, PyMeural
+from .pymeural import (
+    DeviceTurnedOff,
+    LocalCommandError,
+    LocalMeural,
+    LocalResponseError,
+    PyMeural,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -32,10 +38,19 @@ LOCAL_FAILURE_WARNING_THRESHOLD = 3
 # window would otherwise flip the entities back to off and then on again.
 WAKE_GRACE_PERIOD = 30
 
+# After a failed gallery refresh, wait this long before the regular poll tries
+# again, instead of retrying (and warning) on every 60s poll.
+GALLERY_RETRY_DELAY = 300
+
+# While a Canvas stays unreachable, ask the cloud for its current IP address
+# again every this many failed local polls (30 polls of 10s = 5 minutes).
+UNREACHABLE_CLOUD_REFRESH_EVERY = 30
+
 # Errors that mean "the Canvas could not be reached or refused the request".
 LOCAL_REQUEST_ERRORS = (
     DeviceTurnedOff,
     LocalCommandError,
+    LocalResponseError,
     aiohttp.ClientError,
     asyncio.TimeoutError,
 )
@@ -74,7 +89,12 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._update_interval = timedelta(seconds=CLOUD_UPDATE_INTERVAL)
         self._local_coordinators: dict[str, Any] = {}
         self._last_gallery_fetch: float = 0.0
+        self._gallery_retry_at: float = 0.0
         self._gallery_refresh_in_progress: bool = False
+        # Settings written through async_apply_device_settings, with the time
+        # of the write, so a poll that was already in flight (and so may carry
+        # the old values) cannot undo them.
+        self._recent_writes: dict[str, tuple[float, dict[str, Any]]] = {}
 
         super().__init__(
             hass,
@@ -131,6 +151,23 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Run a coroutine as a task that is cancelled when the entry unloads."""
         self.entry.async_create_background_task(self.hass, coro, name)
 
+    def request_refresh_for_unreachable_device(self) -> None:
+        """Refresh cloud data now because a Canvas stopped answering locally.
+
+        The cloud is the only source of a Canvas's current IP address, and the
+        regular poll can be an hour away while all Canvases are asleep.
+        """
+        if self.data is not None:
+            self._create_background_task(
+                self.async_request_refresh(),
+                "meural cloud refresh for unreachable device",
+            )
+
+    @property
+    def last_gallery_fetch(self) -> float:
+        """Return when gallery data was last refreshed (monotonic clock)."""
+        return self._last_gallery_fetch
+
     def notify_sleep_state_changed(self) -> None:
         """Called when a local coordinator's sleep state may have changed."""
         self._update_polling_interval()
@@ -158,6 +195,12 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 f"{str(err) or type(err).__name__}"
             ) from err
 
+        previous = self._recent_writes.get(device_id, (0.0, {}))[1]
+        self._recent_writes[device_id] = (
+            time.monotonic(),
+            {**previous, **settings},
+        )
+
         if self.data:
             device = self.data.get("devices", {}).get(device_id)
             if device is not None:
@@ -167,6 +210,8 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @property
     def galleries_stale(self) -> bool:
         """Return True if gallery data should be refreshed."""
+        if time.monotonic() < self._gallery_retry_at:
+            return False
         if self._last_gallery_fetch == 0.0:
             return True
         return (time.monotonic() - self._last_gallery_fetch) > GALLERY_UPDATE_INTERVAL
@@ -184,6 +229,7 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             existing = self.data or {}
             devices = list(existing.get("devices", {}).values())
             if not devices:
+                self._last_gallery_fetch = time.monotonic()
                 return
 
             device_galleries_by_device: dict[str, list[dict[str, Any]]] = {}
@@ -195,6 +241,7 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             user_galleries = await self.meural.get_user_galleries()
 
             self._last_gallery_fetch = time.monotonic()
+            self._gallery_retry_at = 0.0
 
             if self.data:
                 self.data["device_galleries"] = device_galleries_by_device
@@ -211,6 +258,7 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             asyncio.TimeoutError,
         ) as err:
             _LOGGER.warning("Meural Cloud: Failed to refresh gallery data: %s", err)
+            self._gallery_retry_at = time.monotonic() + GALLERY_RETRY_DELAY
         finally:
             self._gallery_refresh_in_progress = False
 
@@ -219,8 +267,20 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             # Only fetch device settings on the regular poll interval.
             # Gallery data is fetched separately via async_refresh_galleries().
+            fetch_started = time.monotonic()
             devices = await self.meural.get_user_devices()
             devices_by_id = {str(device["id"]): device for device in devices}
+
+            # A setting written while this request was in flight may be missing
+            # from the response; keep the written value. Older writes are
+            # confirmed (or corrected) by this response and can be forgotten.
+            for device_id, (written_at, settings) in list(
+                self._recent_writes.items()
+            ):
+                if written_at < fetch_started:
+                    del self._recent_writes[device_id]
+                elif device_id in devices_by_id:
+                    devices_by_id[device_id].update(settings)
 
             # Keep the local clients on the IP currently reported by the cloud.
             # Canvas IP addresses can change after DHCP lease renewals.
@@ -348,7 +408,9 @@ class LocalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Backlight needs the raw value alongside a possible dedicated-endpoint
         fallback (see _async_get_backlight), so it's handled separately by callers.
         """
-        wifi_status = system_info.get("wifi_status", {})
+        wifi_status = system_info.get("wifi_status")
+        if not isinstance(wifi_status, dict):
+            wifi_status = {}
         return {
             "gsensor": system_info.get("gsensor"),
             "orientation": system_info.get("orientation"),
@@ -382,6 +444,13 @@ class LocalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             reason,
         )
 
+        if self.cloud_coordinator is not None and (
+            self._local_failure_count == LOCAL_FAILURE_WARNING_THRESHOLD
+            or self._local_failure_count % UNREACHABLE_CLOUD_REFRESH_EVERY == 0
+        ):
+            # The Canvas may have a new IP address; only the cloud knows it.
+            self.cloud_coordinator.request_refresh_for_unreachable_device()
+
         if self._local_failure_count >= LOCAL_FAILURE_WARNING_THRESHOLD:
             raise UpdateFailed(
                 f"Cannot reach {self.device.get('alias', self.device_id)} at "
@@ -389,6 +458,10 @@ class LocalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 f"{reason}"
             ) from err
 
+        return self._cached_data()
+
+    def _cached_data(self) -> dict[str, Any]:
+        """Return the last known data with the current sleep state."""
         cached = self.data or {}
         return {
             "sleeping": self._sleeping,
@@ -486,6 +559,19 @@ class LocalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 **fields,
             }
 
+        except LocalCommandError as err:
+            # The Canvas is reachable but answered a status request with
+            # "fail". Keep it available with its last known data; it is not a
+            # connection problem. Reported once until an update succeeds.
+            if not self._unexpected_error_logged:
+                self._unexpected_error_logged = True
+                _LOGGER.warning(
+                    "Meural device %s: Status request was rejected, keeping "
+                    "last known state: %s",
+                    self.device.get("alias", self.device_id),
+                    err,
+                )
+            return self._cached_data()
         except LOCAL_REQUEST_ERRORS as err:
             # Network or connection error - preserve last known sleeping state to avoid
             # flickering between STATE_PLAYING and STATE_OFF on transient failures.

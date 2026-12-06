@@ -6,7 +6,9 @@
             "challenge_expired": "The verification session expired. Start signing in again.",
             "wrong_account": "The account does not match the account that needs reauthentication.",
             "external_url_unavailable": "Home Assistant could not determine the external address used by this browser. Open Home Assistant through its external HTTPS address and try again.",
-            "mobile_login_expired": "The mobile sign-in result expired. Start the sign-in again."
+            "mobile_login_expired": "The mobile sign-in result expired. Start the sign-in again.",
+      "account_action_required": "NETGEAR requires an account update, such as setting a new password, before you can sign in here. Sign in at NETGEAR or in the Meural app first, then try again.",
+      "unknown": "Unexpected error"
         },
         "error": {
             "cannot_connect": "Failed to connect",

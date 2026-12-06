@@ -239,6 +239,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except netgear_auth.CannotConnect:
                 _LOGGER.warning("Meural: Cannot connect to Netgear authentication services")
                 errors["base"] = "cannot_connect"
+            except netgear_auth.AccountActionRequired:
+                return self.async_abort(reason="account_action_required")
             except netgear_auth.InvalidAuth:
                 _LOGGER.warning(
                     "Meural: Authentication session became invalid during challenge"
@@ -290,6 +292,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         except netgear_auth.CannotConnect:
             _LOGGER.warning("Meural: Cannot connect to Netgear authentication services")
             errors["base"] = "cannot_connect"
+        except netgear_auth.AccountActionRequired:
+            return self.async_abort(reason="account_action_required")
         except netgear_auth.InvalidAuth:
             _LOGGER.warning("Meural: NETGEAR rejected the sign-in")
             errors["base"] = "invalid_auth"

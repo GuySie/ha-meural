@@ -9,6 +9,7 @@ from typing import Any
 
 import aiohttp
 from aiohttp.client_exceptions import ClientResponseError
+from yarl import URL
 from homeassistant.exceptions import HomeAssistantError
 
 from .netgear_auth import (
@@ -26,6 +27,20 @@ LOCAL_READ_ATTEMPTS = 2
 LOCAL_RETRY_DELAY = 0.25
 POSTCARD_DOWNLOAD_TIMEOUT = 20
 POSTCARD_UPLOAD_TIMEOUT = 30
+# Largest image the preview will download; it is held in memory for the upload.
+POSTCARD_MAX_BYTES = 50 * 1024 * 1024
+
+
+def _redact_url(url: str) -> str:
+    """Return a URL that is safe to log or show in an error.
+
+    Drops the query string (Home Assistant media URLs carry a signed access
+    token there) and any user:password@ part.
+    """
+    try:
+        return str(URL(url).with_user(None).with_query(None).with_fragment(None))
+    except (TypeError, ValueError):
+        return "the given URL"
 
 # Backoff before retrying a token refresh after a failure, to avoid hammering the
 # auth endpoint (e.g. during an upstream WAF/rate-limit block). Doubles on each
@@ -365,7 +380,18 @@ class LocalMeural:
                         raise_for_status=True,
                         **kwargs,
                     ) as resp:
-                        response = await resp.json(content_type=None)
+                        try:
+                            response = await resp.json(content_type=None)
+                        except ValueError as err:
+                            raise LocalResponseError(
+                                f"{self.ip} did not answer {path} like a Canvas "
+                                "(response is not JSON)"
+                            ) from err
+                        if not isinstance(response, dict) or "response" not in response:
+                            raise LocalResponseError(
+                                f"{self.ip} did not answer {path} like a Canvas "
+                                "(unexpected response format)"
+                            )
                         if response.get("status") == "fail":
                             raise LocalCommandError(
                                 f"Canvas at {self.ip} rejected {path}: "
@@ -488,7 +514,7 @@ class LocalMeural:
         alias = self.device.get("alias", self.ip)
         # The query string can carry a signed, temporarily valid access token
         # (Home Assistant media URLs do), so keep it out of the log.
-        safe_url = url.split("?", 1)[0]
+        safe_url = _redact_url(url)
         _LOGGER.debug("Meural device %s: Sending postcard from %s", alias, safe_url)
 
         async with asyncio.timeout(POSTCARD_DOWNLOAD_TIMEOUT):
@@ -498,7 +524,17 @@ class LocalMeural:
                         f"Could not download the image from {safe_url}: "
                         f"HTTP {download.status}"
                     )
-                image = await download.read()
+                chunks: list[bytes] = []
+                size = 0
+                async for chunk in download.content.iter_chunked(64 * 1024):
+                    size += len(chunk)
+                    if size > POSTCARD_MAX_BYTES:
+                        raise LocalCommandError(
+                            f"The image at {safe_url} is larger than "
+                            f"{POSTCARD_MAX_BYTES // (1024 * 1024)} MB"
+                        )
+                    chunks.append(chunk)
+                image = b"".join(chunks)
         if not image:
             raise LocalCommandError(f"The image at {safe_url} is empty")
 
@@ -533,6 +569,13 @@ class LocalMeural:
 
 class DeviceTurnedOff(HomeAssistantError):
     """Error to indicate device turned off or not connected to the network."""
+
+
+class LocalResponseError(HomeAssistantError):
+    """The address answered, but not the way a Canvas does.
+
+    Typically another device now holds the Canvas's old IP address.
+    """
 
 
 class LocalCommandError(HomeAssistantError):

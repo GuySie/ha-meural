@@ -71,6 +71,59 @@ class LocalCoordinatorWakeTest(unittest.IsolatedAsyncioTestCase):
 
 
 @unittest.skipIf(DataUpdateCoordinator is None, "Home Assistant is not installed")
+class LocalCoordinatorFailureTest(unittest.IsolatedAsyncioTestCase):
+    """How the local coordinator treats the different kinds of bad answers."""
+
+    async def test_rejected_status_request_keeps_canvas_available(self) -> None:
+        local = _local([False])
+        local.local_meural.send_get_galleries = AsyncMock(
+            side_effect=coord.LocalCommandError("fail")
+        )
+
+        for _ in range(5):
+            local.local_meural.send_get_sleep = AsyncMock(return_value=False)
+            data = await local._async_update_data()
+
+        self.assertFalse(data["sleeping"])
+        self.assertEqual(0, local._local_failure_count)
+
+    async def test_non_canvas_answers_make_canvas_unavailable(self) -> None:
+        local = _local([])
+        local.local_meural.send_get_sleep = AsyncMock(
+            side_effect=coord.LocalResponseError("not a Canvas")
+        )
+
+        await local._async_update_data()
+        await local._async_update_data()
+        with self.assertRaises(coord.UpdateFailed):
+            await local._async_update_data()
+
+    async def test_unreachable_canvas_asks_cloud_for_its_address(self) -> None:
+        local = _local([])
+        local.local_meural.send_get_sleep = AsyncMock(
+            side_effect=aiohttp.ClientConnectionError("down")
+        )
+        local.cloud_coordinator = MagicMock()
+
+        for _ in range(coord.LOCAL_FAILURE_WARNING_THRESHOLD):
+            try:
+                await local._async_update_data()
+            except coord.UpdateFailed:
+                pass
+
+        refresh = local.cloud_coordinator.request_refresh_for_unreachable_device
+        refresh.assert_called_once()
+
+    async def test_missing_wifi_status_does_not_break_update(self) -> None:
+        fields = coord.LocalDataUpdateCoordinator._parse_system_fields(
+            {"wifi_status": None, "lux": 12}
+        )
+
+        self.assertIsNone(fields["wifi_signal"])
+        self.assertEqual(12, fields["lux"])
+
+
+@unittest.skipIf(DataUpdateCoordinator is None, "Home Assistant is not installed")
 class CloudCoordinatorTest(unittest.IsolatedAsyncioTestCase):
     """Cloud polling interval and setting writes."""
 
@@ -109,6 +162,42 @@ class CloudCoordinatorTest(unittest.IsolatedAsyncioTestCase):
             await cloud.async_apply_device_settings("7", {"imageShuffle": True})
 
         self.assertFalse(cloud.data["devices"]["7"]["imageShuffle"])
+
+    async def test_poll_in_flight_does_not_undo_a_setting_write(self) -> None:
+        cloud = self._cloud()
+        cloud.data = {"devices": {"7": {"id": 7, "imageShuffle": False}}}
+        cloud.meural.update_device = AsyncMock()
+        cloud.async_set_updated_data = MagicMock()
+
+        async def stale_devices() -> list[dict]:
+            # The write lands while the poll's request is still in flight.
+            await cloud.async_apply_device_settings("7", {"imageShuffle": True})
+            return [{"id": 7, "imageShuffle": False}]
+
+        cloud.meural.get_user_devices = stale_devices
+        cloud._last_gallery_fetch = 1e12
+
+        data = await cloud._async_update_data()
+        self.assertTrue(data["devices"]["7"]["imageShuffle"])
+
+        # The next poll started after the write, so the cloud's answer wins.
+        cloud.meural.get_user_devices = AsyncMock(
+            return_value=[{"id": 7, "imageShuffle": False}]
+        )
+        data = await cloud._async_update_data()
+        self.assertFalse(data["devices"]["7"]["imageShuffle"])
+
+    async def test_failed_gallery_refresh_waits_before_retrying(self) -> None:
+        cloud = self._cloud()
+        cloud.data = {"devices": {"7": {"id": 7}}}
+        cloud.meural.get_device_galleries = AsyncMock(
+            side_effect=aiohttp.ClientError("boom")
+        )
+        self.assertTrue(cloud.galleries_stale)
+
+        await cloud.async_refresh_galleries()
+
+        self.assertFalse(cloud.galleries_stale)
 
     async def test_setting_write_patches_cached_device(self) -> None:
         cloud = self._cloud()

@@ -200,10 +200,12 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
         self._pause_duration = 0
         self._last_fetched_item_id: int | None = None
         self._item_fetch_retry_at = 0.0
+        self._item_fetch_failed_id: int | None = None
         self._last_gsensor: str | None = None
         # Fallback thumbnails for playlists the cloud lists without a cover,
         # keyed by gallery ID, so the media browser looks each one up once.
         self._gallery_thumbnails: dict[str, str] = {}
+        self._gallery_thumbnails_stamp = 0.0
 
     @property
     def meural_device_id(self) -> str:
@@ -280,7 +282,12 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
         # Only fetch if the item changed, to avoid unnecessary cloud API calls.
         if not current_item_id or current_item_id == self._last_fetched_item_id:
             return
-        if time.monotonic() < self._item_fetch_retry_at:
+        if (
+            current_item_id == self._item_fetch_failed_id
+            and time.monotonic() < self._item_fetch_retry_at
+        ):
+            # Only the item whose lookup failed waits; a different item (the
+            # user pressed next) is looked up right away.
             return
 
         try:
@@ -292,6 +299,7 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
             self._current_item = await self.meural.get_item(current_item_id)
             self._last_fetched_item_id = current_item_id
             self._item_fetch_retry_at = 0.0
+            self._item_fetch_failed_id = None
             # Update UI with new thumbnail
             self.async_write_ha_state()
         except (
@@ -303,7 +311,11 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
             MeuralAuthError,
         ) as err:
             # Warn once per outage, then stay quiet until a fetch succeeds.
-            log = _LOGGER.debug if self._item_fetch_retry_at else _LOGGER.warning
+            log = (
+                _LOGGER.debug
+                if self._item_fetch_failed_id is not None
+                else _LOGGER.warning
+            )
             log(
                 "Meural device %s: Error getting current item information: %s",
                 self.name,
@@ -312,6 +324,7 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
             self._current_item = {}
             # Retry later, not on every local poll.
             self._last_fetched_item_id = None
+            self._item_fetch_failed_id = current_item_id
             self._item_fetch_retry_at = time.monotonic() + ITEM_FETCH_RETRY_DELAY
 
     def _create_background_task(self, coro: Any, name: str) -> None:
@@ -472,8 +485,10 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
         if not self.local_coordinator.data:
             return None
         gallery_status = self.local_coordinator.data.get("gallery_status", {})
-        current_item = gallery_status.get("current_item")
-        return int(current_item) if current_item is not None else None
+        try:
+            return int(gallery_status.get("current_item"))
+        except (TypeError, ValueError):
+            return None
 
     @property
     def media_content_type(self):
@@ -685,7 +700,10 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
             return
         gallery_status = self.local_coordinator.data.get("gallery_status", {})
         current_gallery_id = gallery_status.get("current_gallery")
-        if not current_gallery_id or int(current_gallery_id) <= SD_CARD_FOLDER_MAX_ID:
+        try:
+            if int(current_gallery_id or 0) <= SD_CARD_FOLDER_MAX_ID:
+                return
+        except (TypeError, ValueError):
             return
         _LOGGER.debug(
             "Meural device %s: Reloading gallery %s to force current_item update after orientation change",
@@ -883,6 +901,13 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
         Looked up once per gallery and cached; a failure only costs the
         thumbnail, never the whole media browser.
         """
+        # Start over whenever gallery data was refreshed (every 30 minutes and
+        # after "synchronize"): a playlist's first item may have changed.
+        stamp = self.cloud_coordinator.last_gallery_fetch
+        if stamp != self._gallery_thumbnails_stamp:
+            self._gallery_thumbnails.clear()
+            self._gallery_thumbnails_stamp = stamp
+
         key = str(gallery_id)
         if key in self._gallery_thumbnails:
             return self._gallery_thumbnails[key]
@@ -907,8 +932,9 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
                 err,
             )
             return None
-        self._gallery_thumbnails[key] = thumb
-        return thumb
+        if thumb:
+            self._gallery_thumbnails[key] = thumb
+        return thumb or None
 
     async def async_browse_media(self, media_content_type=None, media_content_id=None):
         """Implement the websocket media browsing helper."""
