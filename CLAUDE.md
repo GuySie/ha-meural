@@ -27,6 +27,13 @@ python3 -m unittest discover -s tests
 
 `tests/test_local_api.py` and `tests/test_netgear_auth.py` load `pymeural.py`/`netgear_auth.py` standalone and only need `aiohttp`. `tests/test_coordinator.py` needs `homeassistant` installed and is skipped otherwise. There are no tests for the entities or the config flow; those still need manual testing.
 
+Check against a current Home Assistant, not whatever `pip` picks for the system Python: on an older interpreter pip silently installs an old release (Python 3.13 gets 2026.2). Create a matching environment first:
+
+```bash
+uv venv --python 3.14 /tmp/havenv && uv pip install --python /tmp/havenv/bin/python homeassistant
+/tmp/havenv/bin/python -m unittest discover -s tests
+```
+
 ### Manual Testing
 
 To test changes, install the integration in a Home Assistant instance:
@@ -166,7 +173,7 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 
 - **aiohttp**: Async HTTP client (provided by Home Assistant); the fork's interactive NETGEAR flow uses this, not boto3 — upstream's `manifest.json` still lists `boto3` (its own auth flow depends on it), so merging from upstream will keep reintroducing a `boto3` requirement into this fork's `manifest.json` that nothing here actually imports. Drop it again after each upstream merge.
 - Home Assistant 2026.8+ (upstream v2.4.1 dependency baseline); declared as the minimum in `hacs.json`. Raise it there before using an API from a newer release (e.g. `UpdateFailedUnreachable` needs 2026.12, the central `reauth_successful` translation 2026.10).
-- Python 3.13+ (what Home Assistant 2026.8 requires; `entity.py` uses PEP 695 generics)
+- Python 3.14.2+ (required by Home Assistant since 2026.3; `entity.py` uses PEP 695 generics)
 
 ## Custom Services
 
