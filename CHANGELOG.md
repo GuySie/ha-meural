@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Diagnostics download for the integration (*Settings* → *Devices & Services* → Meural → *Download diagnostics*), with tokens, email, serial numbers, IP address and playlist names removed.
 - `manifest.json` now declares `categories` (`media_entertainment`) and `connectivity` (`cloud`, `network`), so the Home Assistant Marketplace can list and filter the integration.
 - `hacs.json` now declares the minimum supported Home Assistant version (2026.8.0), so HACS doesn't offer this release to older installs.
 
@@ -19,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Canvas that stops answering locally now triggers a cloud refresh to pick up a changed IP address, instead of waiting up to an hour for the next cloud poll while everything is asleep.
 - A setting changed while a cloud poll was in flight (switches, pause, shuffle, duration) no longer snaps back to the old value until the next poll. The backlight slider no longer snaps back either.
 - A failed playlist refresh is retried after 5 minutes instead of on every 60-second poll.
+- `meural.synchronize` no longer skips its playlist refresh when a background refresh happens to be running; it waits and then fetches again.
+- An unexpected error while polling a Canvas now makes it unavailable after three polls, instead of showing its last state as current for as long as the error lasts.
+- Mobile sign-in: if handing the result to Home Assistant fails, the same page can retry instead of the link being used up.
 - Image previews: credentials in the image URL (`user:password@`) are no longer shown in errors or the log, and downloads are limited to 50 MB.
 - `meural.preview_image` and playing an image no longer upload an error page to the Canvas when the image download fails, and no longer report success when the Canvas rejects the upload. Both steps now have a timeout.
 - Playing media-source items and local media now works with Home Assistant's signed URLs for any media path, and passes the entity ID when resolving media (omitting it is deprecated).
@@ -44,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Email addresses and NETGEAR challenge parameter values are no longer written to the log. Routine cloud request failures are logged at debug level by the client; the coordinator reports them once.
 - The preview upload sets its multipart filename explicitly (same request as before; avoids an aiohttp 4 behaviour change).
 - Coordinators are created with their config entry passed explicitly.
+- Entities now use Home Assistant's device-based naming (`has_entity_name`): the entity name is the feature ("Backlight") and Home Assistant puts the device name in front. Existing entity IDs and default names are unchanged; if you renamed the device in Home Assistant, entity names now follow that name.
+- Runtime data is stored on the config entry (`runtime_data`), platforms are unloaded with `async_unload_platforms`, and each platform declares `PARALLEL_UPDATES` (commands to a Canvas are sent one at a time).
 - `hassfest` workflow updated to `actions/checkout@v4`.
 
 ## [2.5.0] - 2026-08-19

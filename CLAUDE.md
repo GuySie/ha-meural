@@ -25,7 +25,16 @@ Run Home Assistant's hassfest validation (GitHub Actions will run this automatic
 python3 -m unittest discover -s tests
 ```
 
-`tests/test_local_api.py` and `tests/test_netgear_auth.py` load `pymeural.py`/`netgear_auth.py` standalone and only need `aiohttp`. `tests/test_coordinator.py` and `tests/test_config_flow.py` need `homeassistant` installed and are skipped otherwise. The config flow tests stub Home Assistant's entry bookkeeping (no running `hass`). There are no tests for the entities; those still need manual testing.
+`tests/test_local_api.py` and `tests/test_netgear_auth.py` load `pymeural.py`/`netgear_auth.py` standalone and only need `aiohttp`. `tests/test_coordinator.py` and `tests/test_config_flow.py` need `homeassistant` installed and are skipped otherwise. The config flow tests stub Home Assistant's entry bookkeeping (no running `hass`).
+
+`tests/integration/` sets the integration up inside a real Home Assistant against a fake Canvas and fake cloud (see `conftest.py`): entity creation and naming, turn on/off, pause, diagnostics redaction, unload/reload, entity IDs surviving an upgrade. It needs `pytest-homeassistant-custom-component`, which pins its own (slightly older) Home Assistant, so use a separate environment and run with pytest:
+
+```bash
+uv venv --python 3.14 /tmp/phcc && uv pip install --python /tmp/phcc/bin/python pytest-homeassistant-custom-component
+/tmp/phcc/bin/python -m pytest
+```
+
+Config flow steps through the UI, the media browser, `play_media` and image preview have no tests inside Home Assistant yet.
 
 Check against a current Home Assistant, not whatever `pip` picks for the system Python: on an older interpreter pip silently installs an old release (Python 3.13 gets 2026.2). Create a matching environment first:
 
@@ -47,7 +56,9 @@ To test changes, install the integration in a Home Assistant instance:
 
 The integration uses two DataUpdateCoordinators for efficient polling:
 
-**CloudDataUpdateCoordinator** (`coordinator.py:49-226`):
+Runtime objects live on the config entry: `entry.runtime_data` is a `MeuralData` (`meural`, `cloud_coordinator`, `local_coordinators`); `MeuralConfigEntry` is the typed entry. `hass.data[DOMAIN]` only holds the mobile sign-in sessions.
+
+**CloudDataUpdateCoordinator** (`coordinator.py`):
 - Polls Meural cloud API every 60 seconds (device settings only), or 3600 seconds (1 hour) when all devices are sleeping
 - Gallery data fetched separately via `async_refresh_galleries()` every 30 minutes (`GALLERY_UPDATE_INTERVAL`)
 - Gallery refresh triggered synchronously at startup (in `__init__.py` after `async_config_entry_first_refresh()`), as a background task on regular poll when stale, lazily on media browser open, and after `synchronize()` service
@@ -59,9 +70,10 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 - Background tasks go through `entry.async_create_background_task()` so they are cancelled on unload
 - `_recent_writes`: settings written during an in-flight poll are re-applied to that poll's result, so a stale response cannot undo an optimistic write
 - A failed gallery refresh is retried by the regular poll only after `GALLERY_RETRY_DELAY` (5 min)
+- Gallery refreshes are serialized by a lock: a caller arriving mid-refresh waits and fetches again (so `synchronize` ends with post-sync data), except the poll's background refresh (`only_if_stale=True`), for which waiting is enough
 - `request_refresh_for_unreachable_device()`: called by a local coordinator on its 3rd consecutive failure and every 30 failures after, because only the cloud knows a Canvas's new IP
 
-**LocalDataUpdateCoordinator** (`coordinator.py:229-450`):
+**LocalDataUpdateCoordinator** (`coordinator.py`):
 - Polls local device API every 10 seconds
 - Each device has its own local coordinator instance
 - Fetches real-time state: sleep status, local galleries, gallery status, gsensor orientation, lux, free space, WiFi signal
@@ -69,7 +81,7 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 - Gracefully handles offline devices without failing the integration
 - Preserves last known sleep state on transient connection failures (no flickering)
 - After an optimistic wake (`set_sleeping_optimistic(False)`), a "still sleeping" report is ignored for `WAKE_GRACE_PERIOD` (30s) while the Canvas wakes up
-- An unexpected (non-connection) error is logged with traceback once, not on every poll
+- An unexpected (non-connection) error is logged with traceback once, not on every poll, and counts as a failed poll (unavailable after 3)
 - Three kinds of bad local answer: connection errors and `LocalResponseError` (answer is not JSON / not Canvas-shaped, e.g. another device on the old IP) count toward unavailability; `LocalCommandError` (`"status": "fail"`) on a poll keeps the Canvas available with cached data
 - Returns cached data when device is unreachable
 
@@ -95,8 +107,10 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 **meural_command** (`entity.py`):
 - Decorator for entity action methods; converts `aiohttp.ClientError`/timeouts into `HomeAssistantError` so a failed action shows a readable error. Actions should raise `ServiceValidationError` for bad input and `HomeAssistantError` for failures rather than logging and returning
 
+Entity naming: all entities set `has_entity_name`; names are the bare feature ("Backlight") and the media player's name is `None` (it is the device's main entity). In `media_player.py` use `self._alias` for logs and errors, not `self.name` (which is `None`). Every platform sets `PARALLEL_UPDATES` (1 for platforms that send commands, 0 for sensors).
+
 **MeuralDeviceInfoMixin** (`entity.py`):
-- Shared `device_info` property (keyed by the device's `productKey`) mixed into the light, number, select, sensor, and switch entity classes, replacing a property that used to be duplicated in each of those files
+- Shared `device_info` property (keyed by the device's `productKey`, plus device name and manufacturer) mixed into the light, number, select, sensor, and switch entity classes, replacing a property that used to be duplicated in each of those files
 
 **LocalMeural** (`pymeural.py`):
 - Local device API client for Canvas web server (http://DEVICE-IP/remote/)
@@ -169,6 +183,7 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 - `media_player.py`: Media player entity implementation and custom services
 - `light.py`: Backlight light entity
 - `sensor.py`: Sensor entities (ambient light, free space, WiFi signal, last cloud contact)
+- `diagnostics.py`: redacted config entry diagnostics
 - `entity.py`: `MeuralDeviceInfoMixin` (shared `device_info` for the light, number, select, sensor, and switch entities) and the `meural_command` action decorator
 - `pymeural.py`: API clients for both cloud and local interfaces
 - `netgear_auth.py`: NETGEAR Accounts/Cognito authentication (interactive login, OTP/MFA challenges, token refresh, WAF detection)

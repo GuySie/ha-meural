@@ -11,7 +11,6 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     LIGHT_LUX,
     SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
@@ -23,24 +22,28 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util.dt import parse_datetime
 
-from .const import DOMAIN
-from .coordinator import CloudDataUpdateCoordinator, LocalDataUpdateCoordinator
+from .coordinator import (
+    CloudDataUpdateCoordinator,
+    LocalDataUpdateCoordinator,
+    MeuralConfigEntry,
+)
 from .entity import MeuralDeviceInfoMixin
 
 _LOGGER = logging.getLogger(__name__)
 
+# Read-only platform: the coordinators do all polling.
+PARALLEL_UPDATES = 0
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    config_entry: ConfigEntry,
+    config_entry: MeuralConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Meural sensor entities."""
-    entry_data = hass.data[DOMAIN][config_entry.entry_id]
-    cloud_coordinator: CloudDataUpdateCoordinator = entry_data["cloud_coordinator"]
-    local_coordinators: dict[str, LocalDataUpdateCoordinator] = entry_data[
-        "local_coordinators"
-    ]
+    entry_data = config_entry.runtime_data
+    cloud_coordinator: CloudDataUpdateCoordinator = entry_data.cloud_coordinator
+    local_coordinators: dict[str, LocalDataUpdateCoordinator] = entry_data.local_coordinators
 
     devices = list(cloud_coordinator.data["devices"].values())
 
@@ -102,7 +105,7 @@ class MeuralLuxSensor(MeuralSensorBase):
     ) -> None:
         """Initialize the sensor."""
         super().__init__(coordinator, device)
-        self._attr_name = f"{device['alias']} Ambient Light"
+        self._attr_name = "Ambient Light"
         self._attr_unique_id = f"{device['id']}_lux"
 
     @property
@@ -131,7 +134,7 @@ class MeuralPhysicalOrientationSensor(MeuralSensorBase):
     ) -> None:
         """Initialize the sensor."""
         super().__init__(coordinator, device)
-        self._attr_name = f"{device['alias']} Physical Orientation"
+        self._attr_name = "Physical Orientation"
         self._attr_unique_id = f"{device['id']}_physical_orientation"
 
     @property
@@ -165,7 +168,7 @@ class MeuralFreeSpaceSensor(MeuralSensorBase):
     ) -> None:
         """Initialize the sensor."""
         super().__init__(coordinator, device)
-        self._attr_name = f"{device['alias']} Free Space"
+        self._attr_name = "Free Space"
         self._attr_unique_id = f"{device['id']}_free_space"
 
     @property
@@ -193,7 +196,7 @@ class MeuralWifiSignalSensor(MeuralSensorBase):
     ) -> None:
         """Initialize the sensor."""
         super().__init__(coordinator, device)
-        self._attr_name = f"{device['alias']} WiFi Signal"
+        self._attr_name = "WiFi Signal"
         self._attr_unique_id = f"{device['id']}_wifi_signal"
 
     @property
@@ -222,7 +225,7 @@ class MeuralLastSeenSensor(MeuralCloudSensorBase):
     ) -> None:
         """Initialize the sensor."""
         super().__init__(coordinator, device)
-        self._attr_name = f"{device['alias']} Last Seen by Cloud"
+        self._attr_name = "Last Seen by Cloud"
         self._attr_unique_id = f"{device['id']}_last_seen"
 
     @property

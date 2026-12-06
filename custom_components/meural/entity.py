@@ -47,7 +47,17 @@ class MeuralDeviceInfoMixin:
 
     _device: dict[str, Any]
 
+    # Entity names are the bare feature ("Backlight"); Home Assistant puts the
+    # device name in front of it.
+    _attr_has_entity_name = True
+
     @property
     def device_info(self) -> dict[str, Any]:
         """Return device information to link this entity to the Meural device."""
-        return {"identifiers": {(DOMAIN, self._device["productKey"])}}
+        return {
+            "identifiers": {(DOMAIN, self._device["productKey"])},
+            # Also given here, so the device has its name even when the media
+            # player entity (which supplies the full details) is disabled.
+            "name": self._device.get("alias"),
+            "manufacturer": "NETGEAR",
+        }

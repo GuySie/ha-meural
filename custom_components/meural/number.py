@@ -7,18 +7,23 @@ from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.components.number import NumberEntity, NumberMode
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
-from .coordinator import CloudDataUpdateCoordinator
+from .coordinator import (
+    CloudDataUpdateCoordinator,
+    MeuralConfigEntry,
+)
 from .entity import MeuralDeviceInfoMixin
 
 _LOGGER = logging.getLogger(__name__)
+
+# Send one command at a time; the Canvas's web server handles
+# concurrent requests poorly. Polling is done by the coordinators.
+PARALLEL_UPDATES = 1
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -61,12 +66,12 @@ NUMBER_DESCRIPTIONS = (
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    config_entry: ConfigEntry,
+    config_entry: MeuralConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Meural number entities."""
-    entry_data = hass.data[DOMAIN][config_entry.entry_id]
-    cloud_coordinator: CloudDataUpdateCoordinator = entry_data["cloud_coordinator"]
+    entry_data = config_entry.runtime_data
+    cloud_coordinator: CloudDataUpdateCoordinator = entry_data.cloud_coordinator
 
     entities = []
     for device in cloud_coordinator.data["devices"].values():
@@ -108,7 +113,7 @@ class MeuralSettingNumber(
         self._device = device
         self._device_id = str(device["id"])
         self._description = description
-        self._attr_name = f"{device['alias']} {description.name}"
+        self._attr_name = description.name
         self._attr_unique_id = f"{device['id']}_{description.unique_suffix}"
         self._attr_icon = description.icon
         self._attr_native_min_value = description.minimum

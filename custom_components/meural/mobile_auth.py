@@ -170,7 +170,6 @@ class MeuralMobileAuthView(HomeAssistantView):
 
         hass: HomeAssistant = request.app[KEY_HASS]
         sessions: dict[str, MobileAuthSession] = hass.data[DOMAIN][_DATA_SESSIONS]
-        sessions.pop(session.state, None)
 
         try:
             result = await hass.config_entries.flow.async_configure(
@@ -184,6 +183,11 @@ class MeuralMobileAuthView(HomeAssistantView):
                 status=web.HTTPBadRequest.status_code,
                 headers={"Cache-Control": "no-store"},
             )
+
+        # The flow took the result (or is gone): the link has done its job.
+        # Before this point it stays valid, so a failed hand-over can be
+        # retried from the same page instead of starting the sign-in again.
+        sessions.pop(session.state, None)
 
         if result["type"] is not FlowResultType.EXTERNAL_STEP_DONE:
             _LOGGER.debug(

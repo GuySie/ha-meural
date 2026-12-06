@@ -8,17 +8,24 @@ from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.components.select import SelectEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, LOCAL_UPDATE_INTERVAL
-from .coordinator import CloudDataUpdateCoordinator, LocalDataUpdateCoordinator
+from .const import LOCAL_UPDATE_INTERVAL
+from .coordinator import (
+    CloudDataUpdateCoordinator,
+    LocalDataUpdateCoordinator,
+    MeuralConfigEntry,
+)
 from .entity import MeuralDeviceInfoMixin, meural_command
 
 _LOGGER = logging.getLogger(__name__)
+
+# Send one command at a time; the Canvas's web server handles
+# concurrent requests poorly. Polling is done by the coordinators.
+PARALLEL_UPDATES = 1
 
 ORIENTATION_PORTRAIT = "portrait"
 ORIENTATION_LANDSCAPE = "landscape"
@@ -61,15 +68,13 @@ SELECT_DESCRIPTIONS = (
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    config_entry: ConfigEntry,
+    config_entry: MeuralConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Meural select entities."""
-    entry_data = hass.data[DOMAIN][config_entry.entry_id]
-    cloud_coordinator: CloudDataUpdateCoordinator = entry_data["cloud_coordinator"]
-    local_coordinators: dict[str, LocalDataUpdateCoordinator] = entry_data[
-        "local_coordinators"
-    ]
+    entry_data = config_entry.runtime_data
+    cloud_coordinator: CloudDataUpdateCoordinator = entry_data.cloud_coordinator
+    local_coordinators: dict[str, LocalDataUpdateCoordinator] = entry_data.local_coordinators
 
     entities = []
     for device in cloud_coordinator.data["devices"].values():
@@ -111,7 +116,7 @@ class MeuralDisplayOrientationSelect(
         """Initialize the orientation select."""
         super().__init__(coordinator)
         self._device = device
-        self._attr_name = f"{device['alias']} Display Orientation"
+        self._attr_name = "Display Orientation"
         self._attr_unique_id = f"{device['id']}_display_orientation"
         self._optimistic_option: str | None = None
         self._optimistic_since: float = 0.0
@@ -186,7 +191,7 @@ class MeuralSettingSelect(
         self._device = device
         self._device_id = str(device["id"])
         self._description = description
-        self._attr_name = f"{device['alias']} {description.name}"
+        self._attr_name = description.name
         self._attr_unique_id = f"{device['id']}_{description.unique_suffix}"
         self._attr_icon = description.icon
         self._attr_options = list(description.options)

@@ -98,6 +98,19 @@ class LocalCoordinatorFailureTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(coord.UpdateFailed):
             await local._async_update_data()
 
+    async def test_unexpected_error_makes_canvas_unavailable(self) -> None:
+        local = _local([])
+        local.local_meural.send_get_sleep = AsyncMock(side_effect=RuntimeError("bug"))
+
+        with self.assertLogs(coord._LOGGER, "ERROR") as logs:
+            await local._async_update_data()
+            await local._async_update_data()
+            with self.assertRaises(coord.UpdateFailed):
+                await local._async_update_data()
+
+        # The traceback is logged once, not on every poll.
+        self.assertEqual(1, len(logs.records))
+
     async def test_unreachable_canvas_asks_cloud_for_its_address(self) -> None:
         local = _local([])
         local.local_meural.send_get_sleep = AsyncMock(
@@ -239,6 +252,41 @@ class CloudCoordinatorTest(unittest.IsolatedAsyncioTestCase):
         )
         data = await cloud._async_update_data()
         self.assertFalse(data["devices"]["7"]["imageShuffle"])
+
+    async def test_refresh_during_running_refresh_fetches_again(self) -> None:
+        """"synchronize" must end with data fetched after it, not be skipped."""
+        import asyncio
+
+        cloud = self._cloud()
+        cloud.data = {"devices": {"7": {"id": 7}}}
+        cloud.async_set_updated_data = MagicMock()
+        release = asyncio.Event()
+        calls = 0
+
+        async def galleries() -> list:
+            nonlocal calls
+            calls += 1
+            await release.wait()
+            return []
+
+        cloud.meural.get_device_galleries = AsyncMock(return_value=[])
+        cloud.meural.get_user_galleries = galleries
+
+        background = asyncio.create_task(
+            cloud.async_refresh_galleries(only_if_stale=True)
+        )
+        await asyncio.sleep(0)
+        second_background = asyncio.create_task(
+            cloud.async_refresh_galleries(only_if_stale=True)
+        )
+        synchronize = asyncio.create_task(cloud.async_refresh_galleries())
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(background, second_background, synchronize)
+
+        # The first background refresh and "synchronize" fetched; the second
+        # background refresh found fresh data and did not.
+        self.assertEqual(2, calls)
 
     async def test_failed_gallery_refresh_waits_before_retrying(self) -> None:
         cloud = self._cloud()

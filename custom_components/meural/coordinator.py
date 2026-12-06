@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from datetime import timedelta
+from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
@@ -90,7 +91,7 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._local_coordinators: dict[str, Any] = {}
         self._last_gallery_fetch: float = 0.0
         self._gallery_retry_at: float = 0.0
-        self._gallery_refresh_in_progress: bool = False
+        self._gallery_refresh_lock = asyncio.Lock()
         # Settings written through async_apply_device_settings, with the time
         # of the write, so a poll that was already in flight (and so may carry
         # the old values) cannot undo them.
@@ -216,15 +217,23 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return True
         return (time.monotonic() - self._last_gallery_fetch) > GALLERY_UPDATE_INTERVAL
 
-    async def async_refresh_galleries(self) -> None:
+    async def async_refresh_galleries(self, *, only_if_stale: bool = False) -> None:
         """Fetch gallery data and update coordinator data in-place.
 
         Called after synchronize() service, when media browser opens with stale data,
         or as a background task when the regular poll detects stale gallery data.
+
+        Refreshes never overlap. A caller that arrives during a running refresh
+        waits for it and then fetches again, so "synchronize" always ends with
+        data fetched after the sync; with only_if_stale the wait is enough.
         """
-        if self._gallery_refresh_in_progress:
-            return
-        self._gallery_refresh_in_progress = True
+        async with self._gallery_refresh_lock:
+            if only_if_stale and not self.galleries_stale:
+                return
+            await self._async_refresh_galleries()
+
+    async def _async_refresh_galleries(self) -> None:
+        """Fetch gallery data; the caller holds the refresh lock."""
         try:
             existing = self.data or {}
             devices = list(existing.get("devices", {}).values())
@@ -259,8 +268,6 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ) as err:
             _LOGGER.warning("Meural Cloud: Failed to refresh gallery data: %s", err)
             self._gallery_retry_at = time.monotonic() + GALLERY_RETRY_DELAY
-        finally:
-            self._gallery_refresh_in_progress = False
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from Meural cloud API."""
@@ -296,7 +303,8 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Schedule a background gallery refresh if data is stale
             if self.galleries_stale:
                 self._create_background_task(
-                    self.async_refresh_galleries(), "meural gallery refresh"
+                    self.async_refresh_galleries(only_if_stale=True),
+                    "meural gallery refresh",
                 )
 
             return {
@@ -579,7 +587,7 @@ class LocalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # server remains running during Meural sleep mode, so this only means the
             # device temporarily dropped off the network, not that it is genuinely sleeping.
             return self._cached_data_after_connection_failure(err)
-        except Exception:
+        except Exception as err:  # pylint: disable=broad-except
             # Unexpected error. Log the traceback once, not on every 10s poll.
             if not self._unexpected_error_logged:
                 self._unexpected_error_logged = True
@@ -587,9 +595,19 @@ class LocalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "Unexpected error updating Meural local device %s",
                     self.device.get("alias", self.device_id),
                 )
-            # Don't fail integration, just return last known data
-            return self.data or {
-                "sleeping": True,
-                "galleries": [],
-                "gallery_status": {},
-            }
+            # Treat it like an unreachable Canvas: cached data for a couple of
+            # polls, then unavailable. Reporting success would show stale state
+            # as current for as long as the error lasts.
+            return self._cached_data_after_connection_failure(err)
+
+
+@dataclass
+class MeuralData:
+    """Runtime objects of one Meural account (config entry)."""
+
+    meural: PyMeural
+    cloud_coordinator: CloudDataUpdateCoordinator
+    local_coordinators: dict[str, LocalDataUpdateCoordinator]
+
+
+type MeuralConfigEntry = ConfigEntry[MeuralData]

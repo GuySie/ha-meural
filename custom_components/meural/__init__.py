@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import DOMAIN
 from . import pymeural
-from .coordinator import CloudDataUpdateCoordinator, LocalDataUpdateCoordinator
+from .coordinator import (
+    CloudDataUpdateCoordinator,
+    LocalDataUpdateCoordinator,
+    MeuralConfigEntry,
+    MeuralData,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,7 +29,7 @@ async def async_setup(hass: HomeAssistant, config: dict):
     return True
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_setup_entry(hass: HomeAssistant, entry: MeuralConfigEntry) -> bool:
     """Set up Meural from a config entry."""
     if "email" not in entry.data:
         _LOGGER.warning("Meural: Authentication changed. Please set up Meural again")
@@ -102,12 +105,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         local_coordinator.cloud_coordinator = cloud_coordinator
     cloud_coordinator.notify_sleep_state_changed()
 
-    # Store meural instance, coordinators, and devices in hass.data
-    hass.data[DOMAIN][entry.entry_id] = {
-        "meural": meural,
-        "cloud_coordinator": cloud_coordinator,
-        "local_coordinators": local_coordinators,
-    }
+    entry.runtime_data = MeuralData(
+        meural=meural,
+        cloud_coordinator=cloud_coordinator,
+        local_coordinators=local_coordinators,
+    )
 
     # Forward to platform setup
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -115,20 +117,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
+async def async_unload_entry(hass: HomeAssistant, entry: MeuralConfigEntry) -> bool:
     """Unload a config entry."""
-    unload_ok = all(
-        await asyncio.gather(
-            *[
-                hass.config_entries.async_forward_entry_unload(entry, component)
-                for component in PLATFORMS
-            ]
-        )
-    )
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        entry_data = hass.data[DOMAIN].pop(entry.entry_id)
-        cloud_coordinator = entry_data["cloud_coordinator"]
-        for device_id in entry_data["local_coordinators"]:
-            cloud_coordinator.unregister_local_coordinator(device_id)
+        data = entry.runtime_data
+        for device_id in list(data.local_coordinators):
+            data.cloud_coordinator.unregister_local_coordinator(device_id)
 
     return unload_ok
