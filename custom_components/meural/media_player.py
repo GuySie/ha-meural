@@ -15,7 +15,7 @@ from homeassistant.components import media_source
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.components.media_player import BrowseError, BrowseMedia
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.network import get_url
@@ -237,6 +237,17 @@ class MeuralEntity(CoordinatorEntity[CloudDataUpdateCoordinator], MediaPlayerEnt
 
         # Fetch initial current item if needed
         await self._fetch_current_item_if_needed()
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Opt in to in-place entity_id changes (Home Assistant 2026.11+).
+
+        Nothing here is keyed on the entity's own entity_id, so there is
+        nothing to update. Without this override, Home Assistant removes and
+        re-adds the entity on a rename because it implements
+        async_added_to_hass; that fallback goes away in 2027.11.
+        """
+        super().async_entity_id_changed(old_entity_id)
 
     async def _fetch_current_item_if_needed(self) -> None:
         """Fetch current item information if not an SD-card folder."""

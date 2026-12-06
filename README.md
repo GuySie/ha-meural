@@ -12,6 +12,7 @@ This integration leverages Meural's API and local interface to control the Meura
 ![Meural Canvas in Media Control card](https://raw.githubusercontent.com/GuySie/ha-meural/master/images/mediacontrolcard.png)
 
 ## Installation
+<!-- ha-marketplace:exclude-start -->
 ### HACS Install
 Go to the HACS interface. Search for `HA-meural` to find this repository, select it and install.  
 
@@ -21,6 +22,7 @@ Restart Home Assistant after installation.
 Copy the `meural` folder inside `custom_components` to your Home Assistant's `custom_components` folder.  
 
 Restart Home Assistant after copying.  
+<!-- ha-marketplace:exclude-end -->
 
 ### Setup
 After restarting go to *Settings*, *Devices & Services*, *Integrations*, and click *+ Add Integration* in the bottom right to add a new integration and find the Meural integration to set up.  

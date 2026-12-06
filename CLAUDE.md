@@ -8,6 +8,8 @@ HA-meural is a Home Assistant custom component that integrates NETGEAR Meural Ca
 
 **Repository**: https://github.com/GuySie/ha-meural
 
+**Home Assistant developer docs** moved to https://contributors.home-assistant.io (old developers.home-assistant.io links redirect there). Check its blog (`/blog/rss.xml`) for deprecations and new APIs before changing integration code; custom-integration deprecation deadlines are announced there.
+
 ## Validation and Testing
 
 ### Validating the Integration
@@ -144,7 +146,7 @@ The integration uses two DataUpdateCoordinators for efficient polling:
 ## Dependencies
 
 - **aiohttp**: Async HTTP client (provided by Home Assistant); the fork's interactive NETGEAR flow uses this, not boto3 — upstream's `manifest.json` still lists `boto3` (its own auth flow depends on it), so merging from upstream will keep reintroducing a `boto3` requirement into this fork's `manifest.json` that nothing here actually imports. Drop it again after each upstream merge.
-- Home Assistant 2026.8+ (upstream v2.4.1 dependency baseline)
+- Home Assistant 2026.8+ (upstream v2.4.1 dependency baseline); declared as the minimum in `hacs.json`. Raise it there before using an API from a newer release (e.g. `UpdateFailedUnreachable` needs 2026.12, the central `reauth_successful` translation 2026.10).
 - Python 3.11+
 
 ## Custom Services
