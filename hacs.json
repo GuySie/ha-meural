@@ -1,3 +1,4 @@
 {
-  "name": "HA-meural"
+  "name": "HA-meural",
+  "homeassistant": "2026.8.0"
 }

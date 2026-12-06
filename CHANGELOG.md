@@ -5,6 +5,16 @@ All notable changes to the ha-meural Home Assistant integration will be document
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `manifest.json` now declares `categories` (`media_entertainment`) and `connectivity` (`cloud`, `network`), so the Home Assistant Marketplace can list and filter the integration.
+- `hacs.json` now declares the minimum supported Home Assistant version (2026.8.0), so HACS doesn't offer this release to older installs.
+
+### Changed
+- The media player opts in to in-place entity ID changes (Home Assistant 2026.11+): renaming its entity ID no longer removes and re-adds the entity.
+- The README's install steps are hidden in the Home Assistant Marketplace, which shows its own install button; GitHub shows the README as before.
+
 ## [2.5.0] - 2026-08-19
 
 ### Fixed
