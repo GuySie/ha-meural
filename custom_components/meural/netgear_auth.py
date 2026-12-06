@@ -172,6 +172,7 @@ class NetgearAuthenticator:
         try:
             response = await self._respond_to_challenge(challenge, answer)
         except _HttpError as err:
+            self._log_http_error("Challenge response", err)
             if self._is_waf_error(err):
                 raise AuthenticationBlocked(
                     "Netgear blocked the authentication request"
@@ -203,6 +204,7 @@ class NetgearAuthenticator:
                 },
             )
         except _HttpError as err:
+            self._log_http_error("Token refresh", err)
             if self._is_waf_error(err):
                 raise AuthenticationBlocked(
                     "Netgear blocked the token refresh"
@@ -304,6 +306,7 @@ class NetgearAuthenticator:
                 },
             )
         except _HttpError as err:
+            self._log_http_error("Token exchange", err)
             if self._is_waf_error(err):
                 raise AuthenticationBlocked(
                     "Netgear blocked the Meural token exchange"
@@ -427,6 +430,7 @@ class NetgearAuthenticator:
         )
 
     def _raise_auth_error(self, err: _HttpError) -> None:
+        self._log_http_error("Authentication", err)
         if self._is_waf_error(err):
             raise AuthenticationBlocked(
                 "Netgear blocked the authentication request"
@@ -467,6 +471,23 @@ class NetgearAuthenticator:
     @staticmethod
     def _response_key(challenge_name: str) -> str:
         return RESPONSE_KEY_MAP.get(challenge_name, "ANSWER")
+
+    @staticmethod
+    def _log_http_error(context: str, err: _HttpError) -> None:
+        """Log Netgear's raw HTTP status/body before it's mapped to a generic exception.
+
+        _HttpError.status/body get discarded once translated into InvalidAuth/
+        CannotConnect/etc, which only carry a fixed message - so without this,
+        there's no way to tell an expired refresh token apart from a revoked
+        one, a password change elsewhere, or a WAF/rate-limit response that
+        slipped past the existing keyword checks. Logged at warning (matching
+        the severity callers already log for the resulting exception) rather
+        than debug, since debug logging has to be turned on ahead of time and
+        we don't know which failure will need this detail until after it hits.
+        """
+        _LOGGER.warning(
+            "Meural: %s failed with HTTP %d: %s", context, err.status, err.body
+        )
 
     @staticmethod
     def _is_user_migration_error(err: _HttpError) -> bool:
